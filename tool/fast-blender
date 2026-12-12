@@ -1,0 +1,3074 @@
+#!/usr/bin/env python3
+"""fast-blender: Agent CLI for the verified Apple M5 Ultra custom Blender 5.4 stack.
+
+Wraps the custom patched Blender binary, persistent
+headless daemon, custom Metal bidirectional temporal denoiser (`temporal_denoise.py`),
+and fixed Reinhard K=64 MetalFX 4 temporal denoiser (`metalfx_denoise.py`).
+
+Compatible with macOS `/usr/bin/python3` (3.9+) using only the standard library for
+`info`, `--help`, `--dry-run`, `daemon`, `render`, and orchestration. Automatically
+re-execs into Blender's bundled Python 3.13.13 only when running commands that need
+`numpy` or `OpenImageIO` (EXR Lanczos3 upscaling, `compare` image metrics, or PNG
+label stamping fallback).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import math
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# ---------------------------------------------------------------------------
+# Resolve from the real script so symlinking the CLI into PATH works.
+# ---------------------------------------------------------------------------
+
+VERSION = "1.0.0"
+BENCH_ROOT = str(pathlib.Path(__file__).resolve().parents[1])
+APP = "bin/Blender.app/Contents/MacOS/Blender"
+SUPER_BLENDER = os.environ.get("FAST_BLENDER_SUPER", f"{BENCH_ROOT}/build/custom/{APP}")
+STOCK_BLENDER = os.environ.get("FAST_BLENDER_STOCK", f"{BENCH_ROOT}/build/stock/{APP}")
+SUPER_VERIFIED_REF = "Blender ea53f332036 + fast-blender patch"
+STOCK_VERIFIED_REF = "Blender ea53f332036"
+BLENDER_PYTHON = os.environ.get(
+    "FAST_BLENDER_PYTHON",
+    str(pathlib.Path(SUPER_BLENDER).parents[1] / "Resources/5.4/python/bin/python3.13"),
+)
+
+DAEMON_DIR = f"{BENCH_ROOT}/daemon"
+DAEMON_SCRIPT = f"{DAEMON_DIR}/blender_daemon.py"
+DAEMON_CLIENT = f"{DAEMON_DIR}/client.py"
+TEMPORAL_DENOISE = f"{BENCH_ROOT}/tracks/temporal-denoise/temporal_denoise.py"
+TEMPORAL_WARP_DYLIB = f"{BENCH_ROOT}/tracks/temporal-denoise/libtemporal_warp.dylib"
+METALFX_DENOISE = f"{BENCH_ROOT}/tracks/metalfx-denoise/metalfx_denoise.py"
+METALFX_DYLIB = f"{BENCH_ROOT}/tracks/metalfx-denoise/libmetalfx_denoise.dylib"
+MFX_PASSES_HOOK = f"{BENCH_ROOT}/tracks/metalfx-denoise/export_mfx_passes_hook.py"
+
+FFMPEG_CANDIDATES = (
+    os.environ.get("FFMPEG_BIN", ""),
+    shutil.which("ffmpeg") or "",
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+)
+
+VALID_DEVICES = ("METAL", "METAL+CPU", "CPU")
+VALID_DENOISERS = ("pre-oidn", "hybrid", "metalfx", "oidn", "none")
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_BUSY = 2
+EXIT_USAGE = 3
+
+# ---------------------------------------------------------------------------
+# Verified Presets (Single Source of Truth — V6)
+# ---------------------------------------------------------------------------
+
+# Explicitly kept OFF across every preset because V3 benchmarks proved they
+# hurt image quality or speed on M5 Ultra:
+#   - CYCLES_VOL_SIMILARITY: biased similarity theory darkening/blur
+#   - CYCLES_VOL_FAST_INTERP: -6.8 dB bias (32.48 vs 39.24 dB on F-22)
+#   - CYCLES_VOL_BIASED_OCTREE: 0.76x slower (9.1M nodes) / -4.7 dB w/ bake
+DISABLED_ENV: Dict[str, str] = {
+    "CYCLES_VOL_SIMILARITY": "0",
+    "CYCLES_VOL_FAST_INTERP": "0",
+    "CYCLES_VOL_BIASED_OCTREE": "0",
+}
+
+_EXACT_ENV: Dict[str, str] = {
+    "CYCLES_METAL_MULTI_QUEUE_SWEEP": "0",
+    "CYCLES_SSS_CHUNK_STEPS": "16",
+    "CYCLES_VOLUME_POW2_DRAINS": "0",
+    "CYCLES_VOL_SHADOW_RR": "1",
+    "CYCLES_VOL_SHADOW_RR_THRESH": "0.10",
+    "CYCLES_VOL_CHUNK_STEPS": "32",
+    "CYCLES_VOLUME_ADAPTIVE_STEP": "64",
+    "CYCLES_METAL_VOLUME_RC": "0",
+    "CYCLES_METAL_SURFACE_RC": "0",
+    "CYCLES_ADAPTIVE_PERCEPTUAL": "0",
+    "CYCLES_VOL_BAKE_GRID": "0",
+    "CYCLES_STBN_TEMPORAL": "0",
+    "CYCLES_MBLUR_ALLOW_VECTOR": "0",
+}
+
+_HERO_ENV: Dict[str, str] = {
+    **_EXACT_ENV,
+    "CYCLES_METAL_VOLUME_RC": "1",
+    "CYCLES_RC_MIN_BOUNCE": "2",
+    "CYCLES_RC_VOL_JITTER": "1.0",
+    "CYCLES_RC_VOL_CELL_SCALE": "1.0",
+    "CYCLES_METAL_SURFACE_RC": "1",
+    "CYCLES_ADAPTIVE_PERCEPTUAL": "1",
+    "CYCLES_VOL_BAKE_GRID": "1",
+    "CYCLES_VOLUME_POW2_DRAINS": "0",
+}
+
+PRESETS: Dict[str, Dict[str, Any]] = {
+    "exact": {
+        "name": "exact",
+        "kind": "still",
+        "summary": "Reference still (opt1-12, chunked SSS=16, volume drain fix, unbiased shadow RR 0.10, chunk=32, caches OFF).",
+        "speedup": "1.7-2.0x vs stock",
+        "quality": "Reference (~57-104 dB PSNR; use --strict-stock-rr to also disable shadow RR)",
+        "default_samples": None,
+        "render_scale": 1.0,
+        "upscale_to_target": False,
+        "default_denoiser": "oidn",
+        "persistent": False,
+        "env": dict(_EXACT_ENV),
+    },
+    "hero": {
+        "name": "hero",
+        "kind": "still",
+        "summary": "High-fidelity single frame (exact + volume/surface radiance caches mb=2, perceptual adaptive, volume bake grid).",
+        "speedup": "3.5-5.1x vs stock",
+        "quality": "Hero grade (42.5 dB @ 1080p GPU, 43.7 dB @ 720p METAL+CPU)",
+        "default_samples": None,
+        "render_scale": 1.0,
+        "upscale_to_target": False,
+        "default_denoiser": "oidn",
+        "persistent": False,
+        "env": dict(_HERO_ENV),
+    },
+    "anim-exact": {
+        "name": "anim-exact",
+        "kind": "anim",
+        "summary": "Reference persistent multi-frame animation (full samples, single-frame OIDN, caches OFF).",
+        "speedup": "~2.0x vs stock",
+        "quality": "Reference animation with persistent memory across frames",
+        "default_samples": None,
+        "render_scale": 1.0,
+        "upscale_to_target": False,
+        "default_denoiser": "oidn",
+        "persistent": True,
+        "env": dict(_EXACT_ENV),
+    },
+    "anim-quality": {
+        "name": "anim-quality",
+        "kind": "anim",
+        "summary": "Full-sample persistent animation with volume & surface caches, single-frame OIDN (no temporal blend).",
+        "speedup": "~7.8x vs stock",
+        "quality": "Full-sample (40.3 dB AgX, 23.16 seconds per frame on F-22 540p at 96 spp)",
+        "default_samples": None,
+        "render_scale": 1.0,
+        "upscale_to_target": False,
+        "default_denoiser": "oidn",
+        "persistent": True,
+        "env": {
+            **_HERO_ENV,
+            "CYCLES_STBN_TEMPORAL": "0",
+            "CYCLES_METAL_MULTI_QUEUE_SWEEP": "2",
+            "CYCLES_MBLUR_ALLOW_VECTOR": "0",
+        },
+    },
+    "anim-crisp": {
+        "name": "anim-crisp",
+        "kind": "anim",
+        "summary": "Default animation: persistent 32 spp + single-pass in-pass motion vectors + Metal pre-oidn temporal denoiser.",
+        "speedup": "~17.8x vs stock",
+        "quality": "Temporal 32 spp (40.0 dB AgX, 10.13 seconds per frame on F-22 540p; use anim-quality for moving reflections)",
+        "default_samples": 32,
+        "render_scale": 1.0,
+        "upscale_to_target": False,
+        "default_denoiser": "pre-oidn",
+        "persistent": True,
+        "env": {
+            **_HERO_ENV,
+            "CYCLES_STBN_TEMPORAL": "0",
+            "CYCLES_METAL_MULTI_QUEUE_SWEEP": "2",
+            "CYCLES_MBLUR_ALLOW_VECTOR": "1",
+        },
+    },
+    "anim-fast": {
+        "name": "anim-fast",
+        "kind": "anim",
+        "summary": "Fast native-res animation: same as anim-crisp at 16 spp + Metal pre-oidn temporal denoiser.",
+        "speedup": "~18.8x vs stock",
+        "quality": "Clean & sharp (38.9 dB AgX, 9.6 seconds per frame vs 180.5 seconds per frame)",
+        "default_samples": 16,
+        "render_scale": 1.0,
+        "upscale_to_target": False,
+        "default_denoiser": "pre-oidn",
+        "persistent": True,
+        "env": {
+            **_HERO_ENV,
+            "CYCLES_STBN_TEMPORAL": "0",
+            "CYCLES_MBLUR_ALLOW_VECTOR": "1",
+        },
+    },
+    "anim-turbo": {
+        "name": "anim-turbo",
+        "kind": "anim",
+        "summary": "1.5x temporal upscale animation (traces at 0.6667x, 24 spp; pre-oidn + Lanczos3 default, or --denoiser metalfx).",
+        "speedup": "~22.7x vs stock",
+        "quality": "Very good draft/fast delivery (38.1 dB pre-oidn L3; 34.3 dB MetalFX 4 K=64)",
+        "default_samples": 24,
+        "render_scale": 1.0 / 1.5,
+        "upscale_to_target": True,
+        "default_denoiser": "pre-oidn",
+        "persistent": True,
+        "env": {
+            **_HERO_ENV,
+            "CYCLES_STBN_TEMPORAL": "0",
+            "CYCLES_MBLUR_ALLOW_VECTOR": "1",
+        },
+    },
+}
+
+STILL_PRESETS = ("hero", "exact")
+ANIM_PRESETS = ("anim-crisp", "anim-fast", "anim-turbo", "anim-quality", "anim-exact")
+ALL_MANAGED_ENV_KEYS = sorted(
+    set(DISABLED_ENV.keys())
+    | set(_EXACT_ENV.keys())
+    | set(_HERO_ENV.keys())
+    | {"CYCLES_RC_HYBRID"}
+)
+
+# ---------------------------------------------------------------------------
+# Auto-reexec into Blender's bundled Python 3.13 (only when needed)
+# ---------------------------------------------------------------------------
+
+
+def _ensure_blender_python(reason: str) -> None:
+    """Re-exec into Blender's bundled Python 3.13 only when numpy/OIIO are missing."""
+    try:
+        import OpenImageIO  # type: ignore  # noqa: F401
+        import numpy  # type: ignore  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    if os.environ.get("FAST_BLENDER_REEXEC") == "1":
+        raise RuntimeError(
+            f"numpy / OpenImageIO unavailable even after re-execing into {sys.executable} ({reason})"
+        )
+    if not os.path.isfile(BLENDER_PYTHON):
+        raise RuntimeError(
+            f"Blender bundled Python 3.13 not found at {BLENDER_PYTHON} (needed for {reason})"
+        )
+    env = os.environ.copy()
+    env["FAST_BLENDER_REEXEC"] = "1"
+    os.execve(BLENDER_PYTHON, [BLENDER_PYTHON, os.path.abspath(__file__), *sys.argv[1:]], env)
+
+
+# ---------------------------------------------------------------------------
+# Utility helpers
+# ---------------------------------------------------------------------------
+
+
+def _find_ffmpeg() -> Optional[str]:
+    for cand in FFMPEG_CANDIDATES:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _parse_wh(text: str, flag: str = "--res") -> Tuple[int, int]:
+    m = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", text)
+    if not m:
+        raise ValueError(f"{flag} must be WxH (e.g. 1920x1080), got {text!r}")
+    w, h = int(m.group(1)), int(m.group(2))
+    if w < 16 or h < 16:
+        raise ValueError(f"{flag} dimensions must be >= 16, got {w}x{h}")
+    return w, h
+
+
+def _even_dim(val: float) -> int:
+    return max(2, int(round(val / 2.0)) * 2)
+
+
+def _fmt_duration(seconds: Optional[float]) -> str:
+    if seconds is None or not math.isfinite(seconds):
+        return "-"
+    s = max(0.0, float(seconds))
+    if s < 60.0:
+        return f"{s:.2f}s"
+    if s < 3600.0:
+        mins = int(s // 60)
+        rem = s - mins * 60
+        return f"{mins}m {rem:04.1f}s"
+    hrs = int(s // 3600)
+    rem = s - hrs * 3600
+    mins = int(rem // 60)
+    sec = rem - mins * 60
+    return f"{hrs}h {mins:02d}m {sec:02.0f}s"
+
+
+def _fmt_bytes(num_bytes: int) -> str:
+    val = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if val < 1024.0 or unit == "GiB":
+            return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _quote_cmd(cmd: Sequence[str]) -> str:
+    return " ".join(shlex.quote(str(c)) for c in cmd)
+
+
+def find_running_blender_processes(exclude_pids: Sequence[int] = ()) -> List[Dict[str, str]]:
+    """Return active Blender executables to warn/guard against GPU contention."""
+    skip = set(exclude_pids) | {os.getpid(), os.getppid()}
+    found: List[Dict[str, str]] = []
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axo", "pid=,stat=,pcpu=,pmem=,comm=,args="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+        )
+    except Exception:
+        return found
+    for line in out.splitlines():
+        parts = line.strip().split(None, 5)
+        if len(parts) < 5:
+            continue
+        pid_s, stat_s, pcpu, pmem, comm = parts[:5]
+        args_s = parts[5] if len(parts) > 5 else comm
+        try:
+            pid = int(pid_s)
+        except ValueError:
+            continue
+        if pid in skip:
+            continue
+        base_comm = os.path.basename(comm).lower()
+        first_tok = args_s.split()[0] if args_s.split() else ""
+        first_base = os.path.basename(first_tok).lower()
+        if base_comm in ("blender", "blender-bin") or first_base in ("blender", "blender-bin"):
+            found.append(
+                {
+                    "pid": pid_s,
+                    "stat": stat_s,
+                    "cpu_pct": pcpu,
+                    "mem_pct": pmem,
+                    "cmd": args_s[:140],
+                }
+            )
+    return found
+
+
+def guard_gpu_idle(*, allow_busy: bool, dry_run: bool, as_json: bool) -> List[Dict[str, str]]:
+    """Abort with EXIT_BUSY if another Blender process is running (unless allowed or dry-run)."""
+    busy = find_running_blender_processes()
+    if not busy or dry_run:
+        return busy
+    if allow_busy:
+        print(
+            f"[fast-blender] WARNING: {len(busy)} active Blender process(es) detected "
+            "(continuing because --allow-busy was set):",
+            file=sys.stderr,
+            flush=True,
+        )
+        for p in busy:
+            print(
+                f"  pid={p['pid']} cpu={p['cpu_pct']}% mem={p['mem_pct']}% {p['cmd']}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return busy
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "GPU busy: active Blender process(es) detected. Re-run with --allow-busy to override.",
+                    "busy_processes": busy,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(
+            f"ERROR: Refusing to start render — {len(busy)} active Blender process(es) detected on this machine:",
+            file=sys.stderr,
+        )
+        for p in busy:
+            print(
+                f"  pid={p['pid']} stat={p['stat']} cpu={p['cpu_pct']}% mem={p['mem_pct']}% | {p['cmd']}",
+                file=sys.stderr,
+            )
+        print(
+            "Wait for the active job to finish, stop it, or pass --allow-busy to override.",
+            file=sys.stderr,
+        )
+    sys.exit(EXIT_BUSY)
+
+
+def build_env(
+    preset_name: str,
+    *,
+    device: str = "METAL",
+    stock: bool = False,
+    strict_stock_rr: bool = False,
+    mblur_vector: Optional[bool] = None,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Build subprocess env and return (full_env, applied_cycles_overrides)."""
+    env = os.environ.copy()
+    for key in ALL_MANAGED_ENV_KEYS:
+        env.pop(key, None)
+
+    if stock:
+        return env, {}
+
+    preset = PRESETS[preset_name]
+    applied: Dict[str, str] = {}
+    applied.update(DISABLED_ENV)
+    applied.update(preset["env"])
+
+    # Sustained-drain batching has only been verified on GPU-only Metal.
+    if device != "METAL":
+        applied["CYCLES_METAL_MULTI_QUEUE_SWEEP"] = "0"
+    if device == "METAL+CPU" and applied.get("CYCLES_METAL_VOLUME_RC") == "1":
+        applied["CYCLES_RC_HYBRID"] = "1"
+    if strict_stock_rr:
+        applied["CYCLES_VOL_SHADOW_RR"] = "0"
+        applied.pop("CYCLES_VOL_SHADOW_RR_THRESH", None)
+    if mblur_vector is not None:
+        applied["CYCLES_MBLUR_ALLOW_VECTOR"] = "1" if mblur_vector else "0"
+
+    env.update(applied)
+    return env, dict(sorted(applied.items()))
+
+
+def select_blender_binary(stock: bool) -> str:
+    return STOCK_BLENDER if stock else SUPER_BLENDER
+
+
+def _log(msg: str, *, as_json: bool = False) -> None:
+    stream = sys.stderr if as_json else sys.stdout
+    print(msg, file=stream, flush=True)
+
+
+def _run_streaming(
+    cmd: Sequence[str],
+    *,
+    env: Dict[str, str],
+    as_json: bool = False,
+    echo_prefix: str = "[fast-blender]",
+    echo_all: bool = False,
+    tail_limit: int = 80,
+) -> Tuple[int, List[str]]:
+    """Run subprocess, streaming marked progress lines immediately (never blocks silently)."""
+    stream = sys.stderr if as_json else sys.stdout
+    tail: List[str] = []
+    proc = subprocess.Popen(
+        list(cmd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    try:
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip("\r\n")
+            if line:
+                tail.append(line)
+                if len(tail) > tail_limit:
+                    del tail[0]
+            if echo_all or line.startswith(echo_prefix) or line.startswith("[temporal") or line.startswith("[metalfx"):
+                print(line, file=stream, flush=True)
+            elif any(tok in line for tok in ("Error:", "Traceback (most recent", "CUDA/Metal error", "Segmentation fault")):
+                print(line, file=sys.stderr, flush=True)
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+        except Exception:
+            proc.kill()
+        raise
+    return rc, tail
+
+
+def _emit_dry_run(payload: Dict[str, Any], *, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return EXIT_OK
+    print(f"[DRY RUN] {payload['command']} ({payload.get('mode_label', '')})")
+    if payload.get("scene"):
+        exists = payload.get("scene_exists", True)
+        note = "" if exists else "  [WARNING: file does not exist yet]"
+        print(f"  scene   : {payload['scene']}{note}")
+    if payload.get("output"):
+        print(f"  output  : {payload['output']}")
+    if payload.get("blender"):
+        print(f"  binary  : {payload['blender']} ({payload.get('binary_label', '')})")
+    if payload.get("preset"):
+        print(f"  preset  : {payload['preset']}  |  device: {payload.get('device', '-')}")
+    if payload.get("details"):
+        for k, v in payload["details"].items():
+            print(f"  {k:<8}: {v}")
+    busy = payload.get("busy_processes") or []
+    if busy:
+        print(f"  gpu     : BUSY ({len(busy)} active Blender process(es); would require --allow-busy)")
+    else:
+        print("  gpu     : idle (0 active Blender processes)")
+    env_ov = payload.get("env")
+    if env_ov:
+        print("  env     :")
+        for k, v in sorted(env_ov.items()):
+            print(f"    {k}={v}")
+    elif env_ov == {}:
+        print("  env     : (clean stock environment; all custom CYCLES_* preset vars unset)")
+    steps = payload.get("steps") or []
+    if steps:
+        print("  steps   :")
+        for i, st in enumerate(steps, 1):
+            print(f"    {i}. {st['label']}")
+            if st.get("cmd"):
+                print(f"       {_quote_cmd(st['cmd'])}")
+    return EXIT_OK
+
+
+def _require_file(path: str, label: str, *, as_json: bool) -> str:
+    abs_p = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(abs_p):
+        msg = f"{label} not found: {abs_p}"
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    return abs_p
+
+
+# ---------------------------------------------------------------------------
+# Tiny 5x7 bitmap font for dependency-free crisp labels (ffmpeg lacks drawtext)
+# ---------------------------------------------------------------------------
+
+_FONT_5X7: Dict[str, Tuple[str, ...]] = {
+    " ": ("00000", "00000", "00000", "00000", "00000", "00000", "00000"),
+    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
+    "C": ("01110", "10001", "10000", "10000", "10000", "10001", "01110"),
+    "D": ("11100", "10010", "10001", "10001", "10001", "10010", "11100"),
+    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
+    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
+    "G": ("01110", "10001", "10000", "10111", "10001", "10001", "01110"),
+    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
+    "J": ("00111", "00010", "00010", "00010", "10010", "10010", "01100"),
+    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
+    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
+    "M": ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
+    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
+    "O": ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
+    "Q": ("01110", "10001", "10001", "10001", "10101", "10010", "01101"),
+    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
+    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
+    "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
+    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
+    "W": ("10001", "10001", "10001", "10101", "10101", "11011", "10001"),
+    "X": ("10001", "10001", "01010", "00100", "01010", "10001", "10001"),
+    "Y": ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
+    "Z": ("11111", "00001", "00010", "00100", "01000", "10000", "11111"),
+    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
+    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+    "6": ("01110", "10000", "11110", "10001", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00001", "01110"),
+    ".": ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
+    ",": ("00000", "00000", "00000", "00000", "00100", "00100", "01000"),
+    ":": ("00000", "01100", "01100", "00000", "01100", "01100", "00000"),
+    "-": ("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
+    "+": ("00000", "00100", "00100", "11111", "00100", "00100", "00000"),
+    "/": ("00001", "00010", "00010", "00100", "01000", "01000", "10000"),
+    "(": ("00010", "00100", "01000", "01000", "01000", "00100", "00010"),
+    ")": ("01000", "00100", "00010", "00010", "00010", "00100", "01000"),
+    "|": ("00100", "00100", "00100", "00100", "00100", "00100", "00100"),
+    "_": ("00000", "00000", "00000", "00000", "00000", "00000", "11111"),
+    "%": ("11001", "11010", "00010", "00100", "01000", "01011", "10011"),
+    "=": ("00000", "00000", "11111", "00000", "11111", "00000", "00000"),
+}
+
+
+def _stamp_label_rgb(arr: Any, text: str, x0: int = 10, y0: int = 10, scale: int = 2) -> None:
+    """Draw a semi-transparent dark pill with crisp white 5x7 text onto uint8/float RGB(A) numpy array."""
+    import numpy as np  # type: ignore
+
+    label = text.upper()[:96]
+    char_w = 6 * scale
+    char_h = 7 * scale
+    pad_x = 6 * scale
+    pad_y = 4 * scale
+    box_w = len(label) * char_w + pad_x * 2
+    box_h = char_h + pad_y * 2
+    h, w = arr.shape[0], arr.shape[1]
+    x1 = min(w, x0 + box_w)
+    y1 = min(h, y0 + box_h)
+    if x0 >= x1 or y0 >= y1:
+        return
+    is_float = np.issubdtype(arr.dtype, np.floating)
+    fg = 1.0 if is_float else 255
+    arr[y0:y1, x0:x1, :3] = (arr[y0:y1, x0:x1, :3] * 0.28).astype(arr.dtype)
+    cx = x0 + pad_x
+    cy = y0 + pad_y
+    for ch in label:
+        glyph = _FONT_5X7.get(ch, _FONT_5X7[" "])
+        for row_i, row in enumerate(glyph):
+            py = cy + row_i * scale
+            if py + scale > h:
+                break
+            for col_i, bit in enumerate(row):
+                if bit == "1":
+                    px = cx + col_i * scale
+                    if px + scale <= w:
+                        arr[py : py + scale, px : px + scale, :3] = fg
+        cx += char_w
+
+
+def _read_image_f32(path: str) -> Any:
+    import OpenImageIO as oiio  # type: ignore
+    import numpy as np  # type: ignore
+
+    buf = oiio.ImageBuf(path)
+    if buf.has_error:
+        raise RuntimeError(f"OpenImageIO failed to read {path}: {buf.geterror()}")
+    arr = buf.get_pixels(oiio.FLOAT)
+    return np.asarray(arr, dtype=np.float32)
+
+
+def _write_png_u8(path: str, rgb_u8: Any) -> None:
+    import OpenImageIO as oiio  # type: ignore
+    import numpy as np  # type: ignore
+
+    arr = np.ascontiguousarray(rgb_u8, dtype=np.uint8)
+    h, w, c = arr.shape
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    spec = oiio.ImageSpec(w, h, c, oiio.UINT8)
+    buf = oiio.ImageBuf(spec)
+    buf.set_pixels(oiio.ROI(0, w, 0, h, 0, 1, 0, c), arr)
+    if not buf.write(path):
+        raise RuntimeError(f"OpenImageIO failed to write {path}: {buf.geterror()}")
+
+
+def _upscale_exr_dir_lanczos3(src_dir: str, dst_dir: str, target_w: int, target_h: int) -> List[str]:
+    """Resize 32-bit float linear EXR files in `src_dir` to (target_w, target_h) with Lanczos3."""
+    import OpenImageIO as oiio  # type: ignore
+
+    os.makedirs(dst_dir, exist_ok=True)
+    exrs = sorted(p for p in os.listdir(src_dir) if p.lower().endswith(".exr"))
+    written: List[str] = []
+    for name in exrs:
+        sp = os.path.join(src_dir, name)
+        dp = os.path.join(dst_dir, name)
+        src = oiio.ImageBuf(sp)
+        if src.has_error:
+            raise RuntimeError(f"Failed reading EXR {sp}: {src.geterror()}")
+        spec = src.spec()
+        roi = oiio.ROI(0, target_w, 0, target_h, 0, 1, 0, spec.nchannels)
+        dst = oiio.ImageBufAlgo.resize(src, filtername="lanczos3", roi=roi)
+        if dst.has_error:
+            raise RuntimeError(f"Lanczos3 resize failed for {sp}: {dst.geterror()}")
+        dst.specmod().set_format(oiio.FLOAT)
+        dst.specmod().attribute("compression", "zip")
+        if not dst.write(dp):
+            raise RuntimeError(f"Failed writing EXR {dp}: {dst.geterror()}")
+        written.append(dp)
+    return written
+
+
+def _compute_image_metrics(ref_path: str, test_path: str) -> Dict[str, Any]:
+    """Compute PSNR (dB), MAE, max abs diff, mean luma delta (%), and NaN/Inf count."""
+    import OpenImageIO as oiio  # type: ignore
+    import numpy as np  # type: ignore
+
+    ref_buf = oiio.ImageBuf(ref_path)
+    test_buf = oiio.ImageBuf(test_path)
+    if ref_buf.has_error:
+        raise RuntimeError(f"Failed reading reference {ref_path}: {ref_buf.geterror()}")
+    if test_buf.has_error:
+        raise RuntimeError(f"Failed reading candidate {test_path}: {test_buf.geterror()}")
+    rspec = ref_buf.spec()
+    tspec = test_buf.spec()
+    if (rspec.width, rspec.height) != (tspec.width, tspec.height):
+        roi = oiio.ROI(0, rspec.width, 0, rspec.height, 0, 1, 0, tspec.nchannels)
+        test_buf = oiio.ImageBufAlgo.resize(test_buf, filtername="lanczos3", roi=roi)
+
+    ref = np.asarray(ref_buf.get_pixels(oiio.FLOAT), dtype=np.float32)[..., :3]
+    test = np.asarray(test_buf.get_pixels(oiio.FLOAT), dtype=np.float32)[..., :3]
+
+    nan_inf_ref = int(np.count_nonzero(~np.isfinite(ref)))
+    nan_inf_test = int(np.count_nonzero(~np.isfinite(test)))
+    ref_c = np.nan_to_num(ref, nan=0.0, posinf=1.0, neginf=0.0)
+    test_c = np.nan_to_num(test, nan=0.0, posinf=1.0, neginf=0.0)
+
+    diff = test_c - ref_c
+    mse = float(np.mean(diff * diff))
+    mae = float(np.mean(np.abs(diff)))
+    max_abs = float(np.max(np.abs(diff)))
+    psnr = float("inf") if mse <= 1e-12 else 10.0 * math.log10(1.0 / mse)
+
+    w = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    luma_ref = float(np.mean(ref_c @ w))
+    luma_test = float(np.mean(test_c @ w))
+    luma_delta_pct = 0.0 if abs(luma_ref) < 1e-8 else 100.0 * (luma_test - luma_ref) / luma_ref
+
+    if psnr >= 50.0:
+        verdict = "Very high similarity (50 dB or more)"
+    elif psnr >= 39.0:
+        verdict = "High similarity (39–50 dB)"
+    elif psnr >= 35.0:
+        verdict = "Check fine detail (35–39 dB)"
+    else:
+        verdict = "Noticeable difference — inspect visually"
+
+    return {
+        "psnr_db": round(psnr, 2) if math.isfinite(psnr) else 999.0,
+        "mae": round(mae, 5),
+        "max_abs": round(max_abs, 5),
+        "luma_delta_pct": round(luma_delta_pct, 2),
+        "nan_inf_ref": nan_inf_ref,
+        "nan_inf_test": nan_inf_test,
+        "verdict": verdict,
+    }
+
+
+def _make_side_by_side_png(left_path: str, right_path: str, out_path: str, left_label: str, right_label: str) -> None:
+    import OpenImageIO as oiio  # type: ignore
+    import numpy as np  # type: ignore
+
+    lb = oiio.ImageBuf(left_path)
+    rb = oiio.ImageBuf(right_path)
+    ls, rs = lb.spec(), rb.spec()
+    if (ls.width, ls.height) != (rs.width, rs.height):
+        roi = oiio.ROI(0, ls.width, 0, ls.height, 0, 1, 0, rs.nchannels)
+        rb = oiio.ImageBufAlgo.resize(rb, filtername="lanczos3", roi=roi)
+    la = np.asarray(lb.get_pixels(oiio.UINT8), dtype=np.uint8)[..., :3].copy()
+    ra = np.asarray(rb.get_pixels(oiio.UINT8), dtype=np.uint8)[..., :3].copy()
+    scale = 2 if ls.width >= 640 else 1
+    _stamp_label_rgb(la, left_label, x0=12, y0=12, scale=scale)
+    _stamp_label_rgb(ra, right_label, x0=12, y0=12, scale=scale)
+    divider = np.full((la.shape[0], 2, 3), 220, dtype=np.uint8)
+    grid = np.concatenate([la, divider, ra], axis=1)
+    _write_png_u8(out_path, grid)
+
+
+def _stitch_contact_sheet_oiio(tiles: Sequence[Tuple[str, str]], out_path: str) -> None:
+    import numpy as np  # type: ignore
+
+    imgs = []
+    for path, label in tiles:
+        arr = _read_image_f32(path)[..., :3]
+        u8 = np.clip(np.round(arr * 255.0), 0, 255).astype(np.uint8)
+        scale = 2 if u8.shape[1] >= 480 else 1
+        _stamp_label_rgb(u8, label, x0=10, y0=10, scale=scale)
+        imgs.append(u8)
+    while len(imgs) < 4:
+        imgs.append(np.zeros_like(imgs[0]))
+    h, w, _ = imgs[0].shape
+    vsep = np.full((h, 2, 3), 64, dtype=np.uint8)
+    top = np.concatenate([imgs[0], vsep, imgs[1]], axis=1)
+    bot = np.concatenate([imgs[2], vsep, imgs[3]], axis=1)
+    hsep = np.full((2, top.shape[1], 3), 64, dtype=np.uint8)
+    grid = np.concatenate([top, hsep, bot], axis=0)
+    _write_png_u8(out_path, grid)
+
+
+def _encode_mp4(png_dir: str, frames: Sequence[int], out_mp4: str, fps: float) -> None:
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found (checked PATH and /opt/homebrew/bin/ffmpeg)")
+    os.makedirs(os.path.dirname(os.path.abspath(out_mp4)), exist_ok=True)
+    if not frames or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("MP4 encoding needs frames and a positive frame rate")
+    # A dense image sequence also works for --step, negative frames and paths with
+    # spaces. Set the input clock once; a concat list repeats its final image.
+    with tempfile.TemporaryDirectory(prefix="fast_blender_mp4_") as seq:
+        for i, frame in enumerate(frames):
+            src = os.path.abspath(os.path.join(png_dir, f"frame_{frame:04d}.png"))
+            if not os.path.isfile(src):
+                raise FileNotFoundError(src)
+            os.symlink(src, os.path.join(seq, f"{i:08d}.png"))
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-framerate",
+            str(fps),
+            "-i",
+            os.path.join(seq, "%08d.png"),
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "18",
+            "-movflags",
+            "+faststart",
+            out_mp4,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr.strip()}")
+
+
+# ---------------------------------------------------------------------------
+# Embedded Blender 5.4 Python scripts (never save/modify input .blend!)
+# ---------------------------------------------------------------------------
+
+_BLENDER_COMMON_SNIPPET = r"""
+import re as _re
+import time as _time
+import bpy
+
+def configure_cycles_device(scene, device_mode):
+    scene.render.engine = "CYCLES"
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    if device_mode == "CPU":
+        scene.cycles.device = "CPU"
+        if hasattr(prefs, "refresh_devices"):
+            prefs.refresh_devices()
+        else:
+            prefs.get_devices()
+        return ["CPU"]
+    scene.cycles.device = "GPU"
+    prefs.compute_device_type = "METAL"
+    if hasattr(prefs, "refresh_devices"):
+        prefs.refresh_devices()
+    else:
+        prefs.get_devices()
+    want = {"METAL"} if device_mode == "METAL" else {"METAL", "CPU"}
+    enabled = []
+    for d in prefs.devices:
+        d.use = (d.type in want)
+        if d.use:
+            enabled.append(f"{d.type}:{d.name}")
+    if not enabled:
+        raise RuntimeError(f"No Cycles devices matched --device {device_mode}")
+    return enabled
+
+def select_camera(scene, camera_name):
+    if not camera_name:
+        return scene.camera.name if scene.camera else None
+    obj = bpy.data.objects.get(camera_name)
+    if obj is None or obj.type != "CAMERA":
+        cams = sorted(o.name for o in bpy.data.objects if o.type == "CAMERA")
+        raise RuntimeError(f"Camera {camera_name!r} not found. Available cameras: {cams}")
+    scene.camera = obj
+    return obj.name
+
+def even_dim(v):
+    return max(2, int(round(float(v) / 2.0)) * 2)
+
+def set_image_format_2d(img_settings, path, fmt_override=None, color_depth=None):
+    ext = path.lower().rsplit(".", 1)[-1] if "." in path else "png"
+    fmt = fmt_override or {
+        "png": "PNG",
+        "jpg": "JPEG",
+        "jpeg": "JPEG",
+        "webp": "WEBP",
+        "exr": "OPEN_EXR",
+    }.get(ext, "PNG")
+    if hasattr(img_settings, "media_type"):
+        img_settings.media_type = "MULTI_LAYER_IMAGE" if fmt == "OPEN_EXR_MULTILAYER" else "IMAGE"
+    img_settings.file_format = fmt
+    if hasattr(img_settings, "color_management"):
+        img_settings.color_management = "FOLLOW_SCENE"
+    if fmt in ("OPEN_EXR", "OPEN_EXR_MULTILAYER"):
+        img_settings.color_mode = "RGBA"
+        img_settings.color_depth = color_depth or "32"
+        img_settings.exr_codec = "ZIP"
+    elif fmt == "PNG":
+        img_settings.color_mode = "RGB"
+        img_settings.color_depth = color_depth or "8"
+        img_settings.compression = 15
+    else:
+        img_settings.color_mode = "RGB"
+        img_settings.quality = 92
+
+def install_progress_handler(interval_s=2.0, label_fn=None):
+    state = {"t0": _time.perf_counter(), "last": 0.0, "last_msg": ""}
+    sample_re = _re.compile(r"Sample\s+(\d+)\s*/\s*(\d+)")
+
+    def _emit(msg, force=False):
+        now = _time.perf_counter()
+        if not force and (now - state["last"]) < interval_s:
+            return
+        if not force and msg == state["last_msg"]:
+            return
+        state["last"] = now
+        state["last_msg"] = msg
+        dt = now - state["t0"]
+        prefix = f" {label_fn()}" if label_fn else ""
+        print(f"[fast-blender]{prefix} [+{dt:6.1f}s] {msg}", flush=True)
+
+    @bpy.app.handlers.persistent
+    def _on_init(*_args):
+        state["t0"] = _time.perf_counter()
+        state["last"] = 0.0
+        _emit("render init", force=True)
+
+    @bpy.app.handlers.persistent
+    def _on_stats(stats_str, *extra):
+        text = stats_str if isinstance(stats_str, str) else ""
+        if not text:
+            for item in extra:
+                if isinstance(item, str):
+                    text = item
+                    break
+        if not text:
+            return
+        force = False
+        m = sample_re.search(text)
+        if m:
+            cur, tot = int(m.group(1)), int(m.group(2))
+            if cur in (1, tot):
+                force = True
+        low = text.lower()
+        if any(k in low for k in ("denoising", "compil", "loading", "building", "finished", "compositing")):
+            force = True
+        _emit(text.strip(), force=force)
+
+    @bpy.app.handlers.persistent
+    def _on_complete(*_args):
+        _emit("render complete", force=True)
+
+    @bpy.app.handlers.persistent
+    def _on_cancel(*_args):
+        _emit("render cancelled", force=True)
+
+    bpy.app.handlers.render_init.append(_on_init)
+    bpy.app.handlers.render_stats.append(_on_stats)
+    bpy.app.handlers.render_complete.append(_on_complete)
+    bpy.app.handlers.render_cancel.append(_on_cancel)
+    return state
+"""
+
+_BLENDER_RENDER_SCRIPT = _BLENDER_COMMON_SNIPPET + r"""
+import argparse, json, os, sys
+
+argv = sys.argv
+tail = argv[argv.index("--") + 1:] if "--" in argv else []
+ap = argparse.ArgumentParser()
+ap.add_argument("--out", required=True)
+ap.add_argument("--exr", default="")
+ap.add_argument("--meta", required=True)
+ap.add_argument("--device", default="METAL")
+ap.add_argument("--frame", type=int, default=None)
+ap.add_argument("--camera", default="")
+ap.add_argument("--res-x", type=int, default=None)
+ap.add_argument("--res-y", type=int, default=None)
+ap.add_argument("--scale", type=float, default=1.0)
+ap.add_argument("--samples", type=int, default=None)
+ap.add_argument("--denoise", choices=("keep", "on", "off"), default="keep")
+ap.add_argument("--no-comp", action="store_true")
+ap.add_argument("--progress-interval", type=float, default=2.0)
+args, _ = ap.parse_known_args(tail)
+
+scene = bpy.context.scene
+enabled = configure_cycles_device(scene, args.device)
+cam_name = select_camera(scene, args.camera)
+
+if args.frame is not None:
+    scene.frame_set(args.frame)
+frame_num = int(scene.frame_current)
+
+base_w = args.res_x if args.res_x is not None else int(round(scene.render.resolution_x * scene.render.resolution_percentage / 100.0))
+base_h = args.res_y if args.res_y is not None else int(round(scene.render.resolution_y * scene.render.resolution_percentage / 100.0))
+ren_w = even_dim(base_w * args.scale) if abs(args.scale - 1.0) > 1e-4 else base_w
+ren_h = even_dim(base_h * args.scale) if abs(args.scale - 1.0) > 1e-4 else base_h
+scene.render.resolution_x = ren_w
+scene.render.resolution_y = ren_h
+scene.render.resolution_percentage = 100
+
+if args.samples is not None:
+    scene.cycles.samples = args.samples
+if args.denoise == "on":
+    scene.cycles.use_denoising = True
+elif args.denoise == "off":
+    scene.cycles.use_denoising = False
+if args.no_comp:
+    scene.render.use_compositing = False
+
+install_progress_handler(interval_s=args.progress_interval, label_fn=lambda: f"[f{frame_num}]")
+print(
+    f"[fast-blender] start render frame={frame_num} cam={cam_name} res={ren_w}x{ren_h} "
+    f"samples={scene.cycles.samples} denoise={scene.cycles.use_denoising} device={args.device} ({enabled})",
+    flush=True,
+)
+
+t0 = _time.perf_counter()
+bpy.ops.render.render(write_still=False)
+t1 = _time.perf_counter()
+
+rr = bpy.data.images["Render Result"]
+os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+scene.render.use_file_extension = False
+scene.render.use_overwrite = True
+set_image_format_2d(scene.render.image_settings, args.out)
+rr.save_render(filepath=args.out, scene=scene)
+
+exr_written = None
+if args.exr:
+    os.makedirs(os.path.dirname(os.path.abspath(args.exr)), exist_ok=True)
+    set_image_format_2d(scene.render.image_settings, args.exr, fmt_override="OPEN_EXR", color_depth="32")
+    rr.save_render(filepath=args.exr, scene=scene)
+    exr_written = args.exr
+t2 = _time.perf_counter()
+
+comp_ng = getattr(scene, "compositing_node_group", None)
+meta = {
+    "frame": frame_num,
+    "camera": cam_name,
+    "resolution": [ren_w, ren_h],
+    "samples": int(scene.cycles.samples),
+    "denoise": bool(scene.cycles.use_denoising),
+    "device": args.device,
+    "enabled_devices": enabled,
+    "compositor": comp_ng.name if (scene.render.use_compositing and comp_ng is not None) else None,
+    "view_transform": str(scene.view_settings.view_transform),
+    "look": str(scene.view_settings.look),
+    "render_s": round(t1 - t0, 4),
+    "save_s": round(t2 - t1, 4),
+    "total_s": round(t2 - t0, 4),
+    "out": args.out,
+    "out_bytes": os.path.getsize(args.out) if os.path.isfile(args.out) else 0,
+    "exr": exr_written,
+}
+with open(args.meta, "w", encoding="utf-8") as fh:
+    json.dump(meta, fh, indent=2)
+print(f"[fast-blender] saved {args.out} (render={t1-t0:.2f}s save={t2-t1:.2f}s)", flush=True)
+"""
+
+_BLENDER_ANIM_SCRIPT = _BLENDER_COMMON_SNIPPET + r"""
+import argparse, importlib.util, json, os, statistics, sys
+
+argv = sys.argv
+tail = argv[argv.index("--") + 1:] if "--" in argv else []
+ap = argparse.ArgumentParser()
+ap.add_argument("--png-dir", required=True)
+ap.add_argument("--exr-dir", required=True)
+ap.add_argument("--meta", required=True)
+ap.add_argument("--mfx-hook", required=True)
+ap.add_argument("--start", type=int, required=True)
+ap.add_argument("--end", type=int, required=True)
+ap.add_argument("--step", type=int, default=1)
+ap.add_argument("--device", default="METAL")
+ap.add_argument("--camera", default="")
+ap.add_argument("--res-x", type=int, default=None)
+ap.add_argument("--res-y", type=int, default=None)
+ap.add_argument("--scale", type=float, default=1.0)
+ap.add_argument("--upscale-to-target", action="store_true")
+ap.add_argument("--samples", type=int, default=None)
+ap.add_argument("--denoiser", choices=("pre-oidn", "hybrid", "metalfx", "oidn", "none"), required=True)
+ap.add_argument("--keep-exr", action="store_true")
+ap.add_argument("--no-comp", action="store_true")
+ap.add_argument("--progress-interval", type=float, default=2.0)
+args, _ = ap.parse_known_args(tail)
+
+scene = bpy.context.scene
+enabled = configure_cycles_device(scene, args.device)
+cam_name = select_camera(scene, args.camera)
+
+base_w = args.res_x if args.res_x is not None else int(round(scene.render.resolution_x * scene.render.resolution_percentage / 100.0))
+base_h = args.res_y if args.res_y is not None else int(round(scene.render.resolution_y * scene.render.resolution_percentage / 100.0))
+ren_w = even_dim(base_w * args.scale) if abs(args.scale - 1.0) > 1e-4 else base_w
+ren_h = even_dim(base_h * args.scale) if abs(args.scale - 1.0) > 1e-4 else base_h
+target_w, target_h = (base_w, base_h) if args.upscale_to_target else (ren_w, ren_h)
+
+comp_ng = getattr(scene, "compositing_node_group", None)
+had_compositor = bool(scene.render.use_compositing and comp_ng is not None and not args.no_comp)
+compositor_name = comp_ng.name if comp_ng is not None else None
+vl0 = scene.view_layers[0]
+had_mist = bool(getattr(vl0, "use_pass_mist", False))
+
+temporal_mode = args.denoiser in ("pre-oidn", "hybrid", "metalfx")
+os.makedirs(args.png_dir, exist_ok=True)
+if temporal_mode or args.keep_exr:
+    os.makedirs(args.exr_dir, exist_ok=True)
+
+scene.render.use_persistent_data = True
+scene.cycles.use_animated_seed = True
+scene.render.resolution_x = ren_w
+scene.render.resolution_y = ren_h
+scene.render.resolution_percentage = 100
+scene.frame_start = args.start
+scene.frame_end = args.end
+scene.frame_step = args.step
+if args.samples is not None:
+    scene.cycles.samples = args.samples
+
+if temporal_mode:
+    mspec = importlib.util.spec_from_file_location("export_mfx_passes_hook", args.mfx_hook)
+    mfx_hook = importlib.util.module_from_spec(mspec)
+    mspec.loader.exec_module(mfx_hook)
+    hargs_list = [
+        "--",
+        "--output", os.path.join(args.exr_dir, "frame_####"),
+        "--cameras-out", os.path.join(args.exr_dir, "cameras.json"),
+        "--samples", str(int(scene.cycles.samples)),
+        "--use-denoising", "1" if args.denoiser == "hybrid" else "0",
+        "--follow-reflections", "0",
+        "--albedo-roughness-weighting", "0",
+        "--exr-codec", "ZIP",
+    ]
+    hargs = mfx_hook.parse_hook_args(hargs_list)
+    mfx_hook.configure_scene_and_install_handler(hargs)
+    # Re-apply persistent/res/device overrides after hook
+    scene.render.use_persistent_data = True
+    scene.cycles.use_animated_seed = True
+    scene.render.resolution_x = ren_w
+    scene.render.resolution_y = ren_h
+    scene.render.resolution_percentage = 100
+    scene.render.use_compositing = False
+    configure_cycles_device(scene, args.device)
+    for vl in scene.view_layers:
+        if not vl.use:
+            continue
+        vl.use_pass_vector = True
+        if had_mist:
+            vl.use_pass_mist = True
+        if hasattr(vl.cycles, "denoising_store_passes"):
+            vl.cycles.denoising_store_passes = True
+else:
+    scene.cycles.use_denoising = (args.denoiser == "oidn")
+    if args.no_comp:
+        scene.render.use_compositing = False
+
+frames = list(range(args.start, args.end + 1, max(1, args.step)))
+cur_ctx = {"label": f"[0/{len(frames)}]"}
+install_progress_handler(interval_s=args.progress_interval, label_fn=lambda: cur_ctx["label"])
+
+print(
+    f"[fast-blender] start anim frames={args.start}..{args.end} (step={args.step}, count={len(frames)}) "
+    f"cam={cam_name} trace={ren_w}x{ren_h} target={target_w}x{target_h} "
+    f"samples={scene.cycles.samples} denoiser={args.denoiser} device={args.device} persistent=True",
+    flush=True,
+)
+
+scene.render.use_file_extension = False
+scene.render.use_overwrite = True
+records = []
+t_seq0 = _time.perf_counter()
+
+for idx, f in enumerate(frames, 1):
+    cur_ctx["label"] = f"[f{f} {idx}/{len(frames)}]"
+    frame_start = _time.perf_counter()
+    scene.frame_set(f)
+    t0 = _time.perf_counter()
+    bpy.ops.render.render(write_still=False)
+    t1 = _time.perf_counter()
+    rr = bpy.data.images["Render Result"]
+    if temporal_mode:
+        ep = os.path.join(args.exr_dir, f"frame_{f:04d}.exr")
+        set_image_format_2d(scene.render.image_settings, ep, fmt_override="OPEN_EXR_MULTILAYER", color_depth="32")
+        rr.save_render(filepath=ep, scene=scene)
+    else:
+        pp = os.path.join(args.png_dir, f"frame_{f:04d}.png")
+        set_image_format_2d(scene.render.image_settings, pp, fmt_override="PNG", color_depth="8")
+        rr.save_render(filepath=pp, scene=scene)
+        if args.keep_exr:
+            ep = os.path.join(args.exr_dir, f"frame_{f:04d}.exr")
+            set_image_format_2d(scene.render.image_settings, ep, fmt_override="OPEN_EXR", color_depth="32")
+            rr.save_render(filepath=ep, scene=scene)
+    t2 = _time.perf_counter()
+    ren_s = t1 - t0
+    save_s = t2 - t1
+    wall_s = t2 - frame_start
+    records.append({"frame": f, "frame_set_s": round(t0 - frame_start, 4), "ren_s": round(ren_s, 4),
+                    "save_s": round(save_s, 4), "wall_s": round(wall_s, 4)})
+    steady_pool = [r["wall_s"] for r in records[1:]] if len(records) > 1 else [records[0]["wall_s"]]
+    med_spf = statistics.median(steady_pool)
+    rem_frames = len(frames) - idx
+    eta_s = rem_frames * med_spf
+    eta_str = f"{int(eta_s // 60)}m {eta_s % 60:04.1f}s" if eta_s >= 60 else f"{eta_s:.1f}s"
+    print(
+        f"[fast-blender] frame {f} ({idx}/{len(frames)}) | ren={ren_s:.2f}s save={save_s:.2f}s | "
+        f"steady={med_spf:.2f} seconds per frame | ETA {eta_str}",
+        flush=True,
+    )
+
+total_s = _time.perf_counter() - t_seq0
+steady_ren = [r["ren_s"] for r in records[1:]] if len(records) > 1 else [records[0]["ren_s"]]
+steady_wall = [r["wall_s"] for r in records[1:]] if len(records) > 1 else [records[0]["wall_s"]]
+meta = {
+    "frames": frames,
+    "camera": cam_name,
+    "render_res": [ren_w, ren_h],
+    "target_res": [target_w, target_h],
+    "samples": int(scene.cycles.samples),
+    "denoiser": args.denoiser,
+    "device": args.device,
+    "enabled_devices": enabled,
+    "has_compositor": had_compositor,
+    "compositor_name": compositor_name,
+    "has_mist": had_mist,
+    "motion_blur": bool(scene.render.use_motion_blur),
+    "view_transform": str(scene.view_settings.view_transform),
+    "look": str(scene.view_settings.look),
+    "total_wall_s": round(total_s, 4),
+    "f1_ren_s": records[0]["ren_s"],
+    "steady_ren_med_s": round(float(statistics.median(steady_ren)), 4),
+    "steady_wall_med_s": round(float(statistics.median(steady_wall)), 4),
+    "records": records,
+}
+with open(args.meta, "w", encoding="utf-8") as fh:
+    json.dump(meta, fh, indent=2)
+print(
+    f"[fast-blender] trace done: {len(frames)}f total={total_s:.2f}s "
+    f"f1={records[0]['wall_s']:.2f}s steady={meta['steady_wall_med_s']:.2f} seconds per frame",
+    flush=True,
+)
+"""
+
+_BLENDER_GRADE_SCRIPT = _BLENDER_COMMON_SNIPPET + r"""
+import argparse, json, os, sys
+
+argv = sys.argv
+tail = argv[argv.index("--") + 1:] if "--" in argv else []
+ap = argparse.ArgumentParser()
+ap.add_argument("--exr-dir", required=True)
+ap.add_argument("--raw-exr-dir", default="")
+ap.add_argument("--png-dir", required=True)
+ap.add_argument("--target-w", type=int, required=True)
+ap.add_argument("--target-h", type=int, required=True)
+ap.add_argument("--use-comp", action="store_true")
+ap.add_argument("--meta", required=True)
+args, _ = ap.parse_known_args(tail)
+
+scene = bpy.context.scene
+os.makedirs(args.png_dir, exist_ok=True)
+scene.render.engine = "CYCLES"
+scene.cycles.device = "CPU"
+scene.cycles.samples = 1
+scene.cycles.use_denoising = False
+scene.render.use_sequencer = False
+scene.render.resolution_x = args.target_w
+scene.render.resolution_y = args.target_h
+scene.render.resolution_percentage = 100
+scene.render.use_file_extension = False
+scene.render.use_overwrite = True
+if hasattr(scene.render, "compositor_device"):
+    scene.render.compositor_device = "CPU"
+
+exr_files = sorted(f for f in os.listdir(args.exr_dir) if f.lower().endswith(".exr"))
+comp_ng = getattr(scene, "compositing_node_group", None)
+comp_applied = False
+comp_note = "none"
+
+def _try_setup_compositor(ng):
+    rl_nodes = [n for n in ng.nodes if n.bl_idname == "CompositorNodeRLayers"]
+    if not rl_nodes:
+        return None, "compositor has no Render Layers node"
+    img_node = ng.nodes.new("CompositorNodeImage")
+    img_node.name = "_fb_denoised_image"
+    raw_node = None
+    needed_aux = []
+    for rl in rl_nodes:
+        for out_sock in rl.outputs:
+            if not out_sock.is_linked:
+                continue
+            if out_sock.name in ("Image", "Alpha"):
+                continue
+            needed_aux.append(out_sock.name)
+    if needed_aux:
+        if not args.raw_exr_dir or not os.path.isdir(args.raw_exr_dir):
+            return None, f"compositor links extra pass(es) {sorted(set(needed_aux))} but raw EXR dir missing"
+        raw_node = ng.nodes.new("CompositorNodeImage")
+        raw_node.name = "_fb_raw_multilayer"
+    return (rl_nodes, img_node, raw_node, sorted(set(needed_aux))), "ok"
+
+def _rewire_once(ng, rl_nodes, img_node, raw_node, needs_scale):
+    links = ng.links
+    missing = []
+    for rl in rl_nodes:
+        for out_sock in list(rl.outputs):
+            if not out_sock.is_linked:
+                continue
+            targets = [lk.to_socket for lk in list(out_sock.links)]
+            src_sock = None
+            if out_sock.name == "Image":
+                src_sock = img_node.outputs.get("Image") or img_node.outputs[0]
+            elif out_sock.name == "Alpha":
+                src_sock = img_node.outputs.get("Alpha")
+            elif raw_node is not None:
+                cand = raw_node.outputs.get(out_sock.name)
+                if cand is None and out_sock.name == "Depth":
+                    cand = raw_node.outputs.get("Z")
+                if cand is not None and needs_scale:
+                    sc_node = ng.nodes.new("CompositorNodeScale")
+                    if hasattr(sc_node, "space"):
+                        sc_node.space = "RENDER_SIZE"
+                    links.new(cand, sc_node.inputs[0])
+                    src_sock = sc_node.outputs[0]
+                else:
+                    src_sock = cand
+            if src_sock is None:
+                missing.append(out_sock.name)
+                continue
+            for lk in list(out_sock.links):
+                links.remove(lk)
+            for dst_sock in targets:
+                links.new(src_sock, dst_sock)
+        ng.nodes.remove(rl)
+    return missing
+
+t0 = _time.perf_counter()
+written = []
+
+use_comp = bool(args.use_comp and scene.render.use_compositing and comp_ng is not None and exr_files)
+if use_comp:
+    try:
+        setup, reason = _try_setup_compositor(comp_ng)
+        if setup is None:
+            comp_note = f"fallback to AgX save_render ({reason})"
+            print(f"[fast-blender] note: compositor {comp_ng.name!r} skipped: {reason}; using scene AgX view_settings", flush=True)
+            use_comp = False
+        else:
+            rl_nodes, img_node, raw_node, needed_aux = setup
+            first_den = bpy.data.images.load(os.path.join(args.exr_dir, exr_files[0]), check_existing=False)
+            first_den.colorspace_settings.name = "Linear Rec.709" if "Linear Rec.709" in [i.identifier for i in first_den.colorspace_settings.bl_rna.properties["name"].enum_items] else first_den.colorspace_settings.name
+            img_node.image = first_den
+            first_raw = None
+            needs_scale = False
+            if raw_node is not None:
+                rp0 = os.path.join(args.raw_exr_dir, exr_files[0])
+                if not os.path.isfile(rp0):
+                    raise RuntimeError(f"missing raw EXR {rp0}")
+                first_raw = bpy.data.images.load(rp0, check_existing=False)
+                raw_node.image = first_raw
+                needs_scale = (tuple(first_raw.size) != (args.target_w, args.target_h))
+            missing = _rewire_once(comp_ng, rl_nodes, img_node, raw_node, needs_scale)
+            if missing:
+                raise RuntimeError(f"unmatched compositor pass socket(s): {missing}")
+
+            for i, name in enumerate(exr_files):
+                dp = os.path.join(args.exr_dir, name)
+                out_png = os.path.join(args.png_dir, os.path.splitext(name)[0] + ".png")
+                cur_den = first_den if i == 0 else bpy.data.images.load(dp, check_existing=False)
+                img_node.image = cur_den
+                cur_raw = None
+                if raw_node is not None:
+                    rp = os.path.join(args.raw_exr_dir, name)
+                    cur_raw = first_raw if i == 0 else bpy.data.images.load(rp, check_existing=False)
+                    raw_node.image = cur_raw
+                bpy.ops.render.render(write_still=False)
+                rr = bpy.data.images["Render Result"]
+                set_image_format_2d(scene.render.image_settings, out_png, fmt_override="PNG", color_depth="8")
+                rr.save_render(filepath=out_png, scene=scene)
+                written.append(out_png)
+                if i > 0:
+                    bpy.data.images.remove(cur_den)
+                    if cur_raw is not None:
+                        bpy.data.images.remove(cur_raw)
+            bpy.data.images.remove(first_den)
+            if first_raw is not None:
+                bpy.data.images.remove(first_raw)
+            comp_applied = True
+            comp_note = f"applied compositor {comp_ng.name!r} (aux={needed_aux})"
+            print(f"[fast-blender] graded {len(written)} frame(s) through compositor {comp_ng.name!r} + {scene.view_settings.view_transform}", flush=True)
+    except Exception as exc:
+        comp_note = f"fallback to AgX save_render ({exc})"
+        print(f"[fast-blender] note: compositor {comp_ng.name!r} fallback ({exc}); grading via scene AgX view_settings", flush=True)
+        written = []
+        use_comp = False
+
+if not use_comp:
+    for name in exr_files:
+        dp = os.path.join(args.exr_dir, name)
+        out_png = os.path.join(args.png_dir, os.path.splitext(name)[0] + ".png")
+        img = bpy.data.images.load(dp, check_existing=False)
+        try:
+            set_image_format_2d(scene.render.image_settings, out_png, fmt_override="PNG", color_depth="8")
+            img.save_render(filepath=out_png, scene=scene)
+            written.append(out_png)
+        finally:
+            bpy.data.images.remove(img)
+    print(f"[fast-blender] graded {len(written)} frame(s) via scene {scene.view_settings.view_transform} ({scene.view_settings.look})", flush=True)
+
+dt = _time.perf_counter() - t0
+with open(args.meta, "w", encoding="utf-8") as fh:
+    json.dump({
+        "count": len(written),
+        "compositor_applied": comp_applied,
+        "compositor_note": comp_note,
+        "view_transform": str(scene.view_settings.view_transform),
+        "look": str(scene.view_settings.look),
+        "grade_s": round(dt, 4),
+    }, fh, indent=2)
+"""
+
+_BLENDER_CONTACT_SCRIPT = _BLENDER_COMMON_SNIPPET + r"""
+import argparse, json, math, os, sys
+from mathutils import Vector
+
+argv = sys.argv
+tail = argv[argv.index("--") + 1:] if "--" in argv else []
+ap = argparse.ArgumentParser()
+ap.add_argument("--tile-dir", required=True)
+ap.add_argument("--meta", required=True)
+ap.add_argument("--device", default="METAL")
+ap.add_argument("--cameras", default="")
+ap.add_argument("--frame", type=int, default=None)
+ap.add_argument("--samples", type=int, default=16)
+ap.add_argument("--tile-w", type=int, default=640)
+ap.add_argument("--tile-h", type=int, default=360)
+ap.add_argument("--clay", action="store_true")
+ap.add_argument("--progress-interval", type=float, default=2.0)
+args, _ = ap.parse_known_args(tail)
+
+scene = bpy.context.scene
+enabled = configure_cycles_device(scene, args.device)
+if args.frame is not None:
+    scene.frame_set(args.frame)
+frame_num = int(scene.frame_current)
+
+scene.render.use_persistent_data = True
+scene.render.resolution_x = args.tile_w
+scene.render.resolution_y = args.tile_h
+scene.render.resolution_percentage = 100
+scene.cycles.samples = args.samples
+scene.cycles.use_denoising = True
+scene.render.use_file_extension = False
+scene.render.use_overwrite = True
+os.makedirs(args.tile_dir, exist_ok=True)
+
+if args.clay:
+    clay_mat = bpy.data.materials.new(name="_fast_blender_clay")
+    clay_mat.use_nodes = True
+    nt = clay_mat.node_tree
+    nt.nodes.clear()
+    out_n = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = (0.48, 0.48, 0.48, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.65
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.3
+    nt.links.new(bsdf.outputs["BSDF"], out_n.inputs["Surface"])
+    for vl in scene.view_layers:
+        vl.material_override = clay_mat
+    for obj in scene.objects:
+        if obj.type == "VOLUME":
+            obj.hide_render = True
+    if scene.world and scene.world.use_nodes and scene.world.node_tree:
+        wnt = scene.world.node_tree
+        for n in wnt.nodes:
+            if n.bl_idname == "ShaderNodeOutputWorld":
+                vol_sock = n.inputs.get("Volume")
+                if vol_sock and vol_sock.is_linked:
+                    for lk in list(vol_sock.links):
+                        wnt.links.remove(lk)
+
+def _guess_orbit_target(base_cam):
+    for c in base_cam.constraints:
+        if c.type in ("TRACK_TO", "DAMPED_TRACK", "LOCKED_TRACK") and c.target is not None:
+            return c.target.matrix_world.translation.copy()
+    mesh_centers = []
+    cam_pos = base_cam.matrix_world.translation
+    cam_fwd = (base_cam.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))).normalized()
+    for obj in scene.objects:
+        if obj.type != "MESH" or obj.hide_render:
+            continue
+        dims = obj.dimensions
+        span = max(dims.x, dims.y, dims.z)
+        if span <= 1e-4 or span > 5000.0:
+            continue
+        bb = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+        center = sum(bb, Vector((0.0, 0.0, 0.0))) / 8.0
+        rel = center - cam_pos
+        if rel.dot(cam_fwd) > 0.0:
+            mesh_centers.append((rel.length, center))
+    if mesh_centers:
+        mesh_centers.sort(key=lambda item: item[0])
+        take = mesh_centers[: max(1, min(8, len(mesh_centers)))]
+        return sum((c for _, c in take), Vector((0.0, 0.0, 0.0))) / len(take)
+    return cam_pos + cam_fwd * 10.0
+
+def _look_at(cam_obj, target):
+    direction = target - cam_obj.location
+    if direction.length < 1e-6:
+        direction = Vector((0.0, 1.0, 0.0))
+    cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+tile_specs = []
+if args.cameras.strip():
+    names = [n.strip() for n in args.cameras.split(",") if n.strip()]
+    if len(names) > 4:
+        names = names[:4]
+    avail = sorted(o.name for o in bpy.data.objects if o.type == "CAMERA")
+    for n in names:
+        obj = bpy.data.objects.get(n)
+        if obj is None or obj.type != "CAMERA":
+            raise RuntimeError(f"Camera {n!r} not found. Available: {avail}")
+        tile_specs.append((obj, n))
+else:
+    base_cam = scene.camera
+    if base_cam is None:
+        cams = [o for o in bpy.data.objects if o.type == "CAMERA"]
+        if not cams:
+            raise RuntimeError("Scene has no camera object for contact-sheet")
+        base_cam = cams[0]
+    target = _guess_orbit_target(base_cam)
+    offset = base_cam.matrix_world.translation - target
+    radius = max(1.0, offset.length)
+    horiz = math.hypot(offset.x, offset.y)
+    base_az = math.atan2(offset.y, offset.x)
+    base_el = math.atan2(offset.z, max(1e-4, horiz))
+    angles = [
+        (f"{base_cam.name} (0d)", 0.0, 0.0, 1.0, True),
+        ("Front 3/4 (+45d)", math.radians(45.0), 0.0, 1.0, False),
+        ("Rear 3/4 (+135d)", math.radians(135.0), math.radians(6.0), 1.05, False),
+        ("High Orbit (+90d)", math.radians(90.0), math.radians(24.0), 1.18, False),
+    ]
+    for i, (label, daz, delv, rscale, use_orig) in enumerate(angles):
+        if use_orig:
+            tile_specs.append((base_cam, label))
+            continue
+        cdata = base_cam.data.copy()
+        cobj = bpy.data.objects.new(f"_fb_orbit_{i}", cdata)
+        scene.collection.objects.link(cobj)
+        az = base_az + daz
+        el = max(math.radians(-65.0), min(math.radians(78.0), base_el + delv))
+        r = radius * rscale
+        cobj.location = target + Vector((
+            r * math.cos(el) * math.cos(az),
+            r * math.cos(el) * math.sin(az),
+            r * math.sin(el),
+        ))
+        _look_at(cobj, target)
+        tile_specs.append((cobj, label))
+
+cur_ctx = {"label": "[tile 1/4]"}
+install_progress_handler(interval_s=args.progress_interval, label_fn=lambda: cur_ctx["label"])
+
+print(
+    f"[fast-blender] start contact-sheet frame={frame_num} tiles={len(tile_specs)} "
+    f"size={args.tile_w}x{args.tile_h} samples={args.samples} clay={args.clay} device={args.device}",
+    flush=True,
+)
+
+t_all0 = _time.perf_counter()
+out_tiles = []
+for idx, (cam_obj, label) in enumerate(tile_specs, 1):
+    cur_ctx["label"] = f"[tile {idx}/{len(tile_specs)}]"
+    scene.camera = cam_obj
+    t0 = _time.perf_counter()
+    bpy.ops.render.render(write_still=False)
+    t1 = _time.perf_counter()
+    tp = os.path.join(args.tile_dir, f"tile_{idx}.png")
+    set_image_format_2d(scene.render.image_settings, tp, fmt_override="PNG", color_depth="8")
+    bpy.data.images["Render Result"].save_render(filepath=tp, scene=scene)
+    tag = f"{label} [CLAY]" if args.clay else label
+    out_tiles.append({"index": idx, "path": tp, "label": tag, "render_s": round(t1 - t0, 4)})
+    print(f"[fast-blender] tile {idx}/{len(tile_specs)} {label} done in {t1-t0:.2f}s", flush=True)
+
+meta = {
+    "frame": frame_num,
+    "tile_size": [args.tile_w, args.tile_h],
+    "samples": args.samples,
+    "clay": bool(args.clay),
+    "device": args.device,
+    "enabled_devices": enabled,
+    "total_s": round(_time.perf_counter() - t_all0, 4),
+    "tiles": out_tiles,
+}
+with open(args.meta, "w", encoding="utf-8") as fh:
+    json.dump(meta, fh, indent=2)
+"""
+
+
+# ---------------------------------------------------------------------------
+# Subcommand handlers
+# ---------------------------------------------------------------------------
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    busy = find_running_blender_processes()
+    ffmpeg = _find_ffmpeg()
+
+    def _bin_info(path: str, ref: str) -> Dict[str, Any]:
+        exists = os.path.isfile(path)
+        st = os.stat(path) if exists else None
+        return {
+            "path": path,
+            "exists": exists,
+            "ref": ref,
+            "size_bytes": st.st_size if st else None,
+            "mtime": datetime.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds") if st else None,
+        }
+
+    super_ref = SUPER_VERIFIED_REF
+    stock_ref = STOCK_VERIFIED_REF
+    tools_info = {
+        "blender_python": {"path": BLENDER_PYTHON, "exists": os.path.isfile(BLENDER_PYTHON)},
+        "daemon_server": {"path": DAEMON_SCRIPT, "exists": os.path.isfile(DAEMON_SCRIPT)},
+        "daemon_client": {"path": DAEMON_CLIENT, "exists": os.path.isfile(DAEMON_CLIENT)},
+        "temporal_denoise": {
+            "path": TEMPORAL_DENOISE,
+            "exists": os.path.isfile(TEMPORAL_DENOISE),
+            "metal_dylib": os.path.isfile(TEMPORAL_WARP_DYLIB),
+        },
+        "metalfx_denoise": {
+            "path": METALFX_DENOISE,
+            "exists": os.path.isfile(METALFX_DENOISE),
+            "metal_dylib": os.path.isfile(METALFX_DYLIB),
+        },
+        "mfx_passes_hook": {"path": MFX_PASSES_HOOK, "exists": os.path.isfile(MFX_PASSES_HOOK)},
+        "ffmpeg": {"path": ffmpeg, "exists": bool(ffmpeg)},
+    }
+    payload = {
+        "ok": True,
+        "version": VERSION,
+        "host_python": f"{sys.version.split()[0]} ({sys.executable})",
+        "binaries": {
+            "super": _bin_info(SUPER_BLENDER, super_ref),
+            "stock": _bin_info(STOCK_BLENDER, stock_ref),
+        },
+        "tools": tools_info,
+        "disabled_by_default": DISABLED_ENV,
+        "presets": list(PRESETS.values()),
+        "gpu_status": "busy" if busy else "idle",
+        "busy_processes": busy,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return EXIT_OK
+
+    sb = payload["binaries"]["super"]
+    kb = payload["binaries"]["stock"]
+    print(f"fast-blender {VERSION} — Apple M5 Ultra custom Blender 5.4 stack")
+    print(f"  Host Python : {payload['host_python']}")
+    print(f"  Custom bin  : {sb['path']}  ({'OK' if sb['exists'] else 'MISSING'}, {sb['ref']})")
+    print(f"  Stock bin   : {kb['path']}  ({'OK' if kb['exists'] else 'MISSING'}, {kb['ref']})")
+    print(f"  Blender Py  : {BLENDER_PYTHON}  ({'OK' if tools_info['blender_python']['exists'] else 'MISSING'})")
+    print(f"  Daemon      : {DAEMON_CLIENT}  ({'OK' if tools_info['daemon_client']['exists'] else 'MISSING'})")
+    print(
+        f"  pre-oidn    : {TEMPORAL_DENOISE}  "
+        f"({'OK' if tools_info['temporal_denoise']['exists'] else 'MISSING'}, "
+        f"metal dylib={'OK' if tools_info['temporal_denoise']['metal_dylib'] else 'MISSING'})"
+    )
+    print(
+        f"  MetalFX 4   : {METALFX_DENOISE}  "
+        f"({'OK' if tools_info['metalfx_denoise']['exists'] else 'MISSING'}, "
+        f"dylib={'OK' if tools_info['metalfx_denoise']['metal_dylib'] else 'MISSING'})"
+    )
+    print(f"  ffmpeg      : {ffmpeg or 'MISSING'}")
+    if busy:
+        print(f"  GPU status  : BUSY ({len(busy)} active Blender process(es)):")
+        for p in busy:
+            print(f"    - pid={p['pid']} stat={p['stat']} cpu={p['cpu_pct']}% mem={p['mem_pct']}% | {p['cmd']}")
+    else:
+        print("  GPU status  : IDLE (0 active Blender processes)")
+
+    print("\nVerified Presets:")
+    print(f"  {'PRESET':<13} {'TYPE':<6} {'SAMPLES':<8} {'SCALE':<7} {'DENOISER':<9} {'SPEEDUP':<18} QUALITY / NOTES")
+    print("  " + "-" * 102)
+    for name in ("exact", "hero", "anim-exact", "anim-quality", "anim-crisp", "anim-fast", "anim-turbo"):
+        p = PRESETS[name]
+        spp = str(p["default_samples"]) if p["default_samples"] is not None else "scene"
+        sc = "1/1.5x" if p["upscale_to_target"] else "1.0x"
+        tag = f"{name}*" if name in ("hero", "anim-crisp") else name
+        print(
+            f"  {tag:<13} {p['kind']:<6} {spp:<8} {sc:<7} {p['default_denoiser']:<9} "
+            f"{p['speedup']:<18} {p['quality']}"
+        )
+    print("  (* default for `render` / `anim`)")
+    print(
+        "\nKept OFF by default (V3 regressions): "
+        + ", ".join(f"{k}=0" for k in sorted(DISABLED_ENV.keys()))
+    )
+    return EXIT_OK
+
+
+def _execute_render(
+    *,
+    scene_path: str,
+    out_path: str,
+    preset: str,
+    device: str,
+    frame: Optional[int],
+    camera: Optional[str],
+    res: Optional[Tuple[int, int]],
+    scale: float,
+    samples: Optional[int],
+    denoise: str,
+    no_comp: bool,
+    strict_stock_rr: bool,
+    stock: bool,
+    exr_path: Optional[str],
+    progress_interval: float,
+    allow_busy: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> Dict[str, Any]:
+    scene_abs = os.path.abspath(os.path.expanduser(scene_path))
+    out_abs = os.path.abspath(os.path.expanduser(out_path))
+    exr_abs = os.path.abspath(os.path.expanduser(exr_path)) if exr_path else ""
+    blender_bin = select_blender_binary(stock)
+    full_env, applied_env = build_env(
+        preset,
+        device=device,
+        stock=stock,
+        strict_stock_rr=strict_stock_rr,
+        mblur_vector=False,
+    )
+    busy = guard_gpu_idle(allow_busy=allow_busy, dry_run=dry_run, as_json=as_json)
+
+    script_args = [
+        "--out", out_abs,
+        "--meta", "<tmp>/meta.json",
+        "--device", device,
+        "--scale", f"{scale:.6f}",
+        "--denoise", denoise,
+        "--progress-interval", str(progress_interval),
+    ]
+    if exr_abs:
+        script_args += ["--exr", exr_abs]
+    if frame is not None:
+        script_args += ["--frame", str(frame)]
+    if camera:
+        script_args += ["--camera", camera]
+    if res is not None:
+        script_args += ["--res-x", str(res[0]), "--res-y", str(res[1])]
+    if samples is not None:
+        script_args += ["--samples", str(samples)]
+    if no_comp:
+        script_args.append("--no-comp")
+
+    if dry_run:
+        preview_cmd = [
+            blender_bin, "-b", scene_abs, "--factory-startup", "-noaudio",
+            "--python", "<tmp>/render.py", "--python-exit-code", "1",
+            "--", *script_args,
+        ]
+        return {
+            "ok": True,
+            "dry_run": True,
+            "command": "render",
+            "mode_label": "stock reference" if stock else f"preset={preset}",
+            "scene": scene_abs,
+            "scene_exists": os.path.isfile(scene_abs),
+            "output": out_abs,
+            "exr": exr_abs or None,
+            "blender": blender_bin,
+            "binary_label": STOCK_VERIFIED_REF if stock else SUPER_VERIFIED_REF,
+            "preset": "stock" if stock else preset,
+            "device": device,
+            "details": {
+                "frame": frame if frame is not None else "scene current",
+                "camera": camera or "scene active",
+                "res": f"{res[0]}x{res[1]}" if res else "scene native",
+                "scale": scale,
+                "samples": samples if samples is not None else "scene default",
+                "denoise": denoise,
+                "exr": exr_abs or "none",
+                "progress": f"live flush every {progress_interval}s",
+            },
+            "env": applied_env,
+            "busy_processes": busy,
+            "steps": [{"label": "Single-frame Cycles render (input .blend read-only)", "cmd": preview_cmd}],
+        }
+
+    _require_file(scene_abs, "Scene .blend", as_json=as_json)
+    _require_file(blender_bin, "Blender binary", as_json=as_json)
+
+    with tempfile.TemporaryDirectory(prefix="fast_blender_render_") as tmpdir:
+        script_p = os.path.join(tmpdir, "render.py")
+        meta_p = os.path.join(tmpdir, "meta.json")
+        with open(script_p, "w", encoding="utf-8") as fh:
+            fh.write(_BLENDER_RENDER_SCRIPT)
+        real_args = [meta_p if a == "<tmp>/meta.json" else a for a in script_args]
+        cmd = [
+            blender_bin, "-b", scene_abs, "--factory-startup", "-noaudio",
+            "--python", script_p, "--python-exit-code", "1",
+            "--", *real_args,
+        ]
+        t0 = time.perf_counter()
+        rc, tail = _run_streaming(cmd, env=full_env, as_json=as_json)
+        wall_s = time.perf_counter() - t0
+        if rc != 0 or not os.path.isfile(meta_p):
+            err = f"Blender render failed (exit code {rc})"
+            if tail:
+                err += "\n" + "\n".join(tail[-25:])
+            raise RuntimeError(err)
+        with open(meta_p, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        meta["ok"] = True
+        meta["preset"] = "stock" if stock else preset
+        meta["binary"] = blender_bin
+        meta["wall_s"] = round(wall_s, 4)
+        meta["env"] = applied_env
+        return meta
+
+
+def cmd_render(args: argparse.Namespace) -> int:
+    res = _parse_wh(args.res, "--res") if args.res else None
+    result = _execute_render(
+        scene_path=args.scene,
+        out_path=args.output,
+        preset=args.preset,
+        device=args.device,
+        frame=args.frame,
+        camera=args.camera,
+        res=res,
+        scale=args.scale,
+        samples=args.samples,
+        denoise=args.denoise,
+        no_comp=args.no_comp,
+        strict_stock_rr=args.strict_stock_rr,
+        stock=args.stock,
+        exr_path=args.exr,
+        progress_interval=args.progress_interval,
+        allow_busy=args.allow_busy,
+        dry_run=args.dry_run,
+        as_json=args.json,
+    )
+    if args.dry_run:
+        return _emit_dry_run(result, as_json=args.json)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        w, h = result["resolution"]
+        print(
+            f"DONE [{result['preset']}] {result['out']} ({_fmt_bytes(result['out_bytes'])}) | "
+            f"{w}x{h} {result['samples']} spp f{result['frame']} | "
+            f"render={_fmt_duration(result['render_s'])} total={_fmt_duration(result['wall_s'])}"
+        )
+        if result.get("exr"):
+            print(f"  EXR: {result['exr']}")
+    return EXIT_OK
+
+
+def _execute_anim(
+    *,
+    scene_path: str,
+    out_dir: str,
+    start: int,
+    end: int,
+    step: int,
+    preset: str,
+    device: str,
+    camera: Optional[str],
+    res: Optional[Tuple[int, int]],
+    scale_override: Optional[float],
+    samples_override: Optional[int],
+    denoiser_override: Optional[str],
+    no_comp: bool,
+    mp4_path: Optional[str],
+    fps: float,
+    keep_exr: bool,
+    strict_stock_rr: bool,
+    stock: bool,
+    progress_interval: float,
+    allow_busy: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> Dict[str, Any]:
+    if end < start:
+        raise ValueError(f"--end ({end}) must be >= --start ({start})")
+    if step < 1:
+        raise ValueError(f"--step ({step}) must be >= 1")
+
+    pinfo = PRESETS[preset]
+    denoiser = denoiser_override or ("oidn" if stock else pinfo["default_denoiser"])
+    samples = samples_override if samples_override is not None else (None if stock else pinfo["default_samples"])
+    upscale_to_target = bool(pinfo["upscale_to_target"] and not stock and denoiser in ("pre-oidn", "hybrid", "metalfx"))
+    scale = scale_override if scale_override is not None else (1.0 if stock else pinfo["render_scale"])
+    temporal_mode = denoiser in ("pre-oidn", "hybrid", "metalfx")
+    needs_l3_upscale = bool(upscale_to_target and abs(scale - 1.0) > 1e-4 and denoiser in ("pre-oidn", "hybrid"))
+
+    if not dry_run and needs_l3_upscale:
+        _ensure_blender_python("Lanczos3 EXR upscaling")
+
+    scene_abs = os.path.abspath(os.path.expanduser(scene_path))
+    out_abs = os.path.abspath(os.path.expanduser(out_dir))
+    mp4_abs = os.path.abspath(os.path.expanduser(mp4_path)) if mp4_path else None
+    blender_bin = select_blender_binary(stock)
+    full_env, applied_env = build_env(
+        preset,
+        device=device,
+        stock=stock,
+        strict_stock_rr=strict_stock_rr,
+        mblur_vector=(temporal_mode and not stock),
+    )
+    busy = guard_gpu_idle(allow_busy=allow_busy, dry_run=dry_run, as_json=as_json)
+    frames = list(range(start, end + 1, step))
+
+    den_exr_dir = os.path.join(out_abs, "exr")
+    raw_exr_dir = os.path.join(out_abs, "raw_exr") if keep_exr else "<tmp>/raw_exr"
+
+    steps_preview: List[Dict[str, Any]] = []
+    trace_cmd_preview = [
+        blender_bin, "-b", scene_abs, "--factory-startup", "-noaudio",
+        "--python", "<tmp>/anim.py", "--python-exit-code", "1",
+        "--",
+        "--png-dir", out_abs,
+        "--exr-dir", raw_exr_dir if temporal_mode else den_exr_dir,
+        "--meta", "<tmp>/trace_meta.json",
+        "--mfx-hook", MFX_PASSES_HOOK,
+        "--start", str(start), "--end", str(end), "--step", str(step),
+        "--device", device,
+        "--scale", f"{scale:.6f}",
+        "--denoiser", denoiser,
+        "--progress-interval", str(progress_interval),
+    ]
+    if upscale_to_target:
+        trace_cmd_preview.append("--upscale-to-target")
+    if camera:
+        trace_cmd_preview += ["--camera", camera]
+    if res is not None:
+        trace_cmd_preview += ["--res-x", str(res[0]), "--res-y", str(res[1])]
+    if samples is not None:
+        trace_cmd_preview += ["--samples", str(samples)]
+    if keep_exr:
+        trace_cmd_preview.append("--keep-exr")
+    if no_comp:
+        trace_cmd_preview.append("--no-comp")
+    steps_preview.append({"label": f"Persistent Cycles trace ({len(frames)} frames, read-only .blend)", "cmd": trace_cmd_preview})
+
+    if denoiser == "pre-oidn":
+        td_out = "<tmp>/den_low_exr" if needs_l3_upscale else den_exr_dir
+        steps_preview.append({
+            "label": "Metal temporal denoise (pre-oidn + OIDN Metal high)",
+            "cmd": [
+                BLENDER_PYTHON, TEMPORAL_DENOISE,
+                "-i", raw_exr_dir, "-o", td_out,
+                "--mode", "pre-oidn", "--backend", "metal",
+                "--oidn", "metal", "--oidn-quality", "high",
+                "--radius", "2", "--tonemap", "karis", "--tonemap-knee", "4.0",
+                "--report", os.path.join(den_exr_dir, "temporal_report.json"),
+            ],
+        })
+    elif denoiser == "hybrid":
+        td_out = "<tmp>/den_low_exr" if needs_l3_upscale else den_exr_dir
+        steps_preview.append({
+            "label": "Metal temporal denoise (hybrid on per-frame OIDN EXRs)",
+            "cmd": [
+                BLENDER_PYTHON, TEMPORAL_DENOISE,
+                "-i", raw_exr_dir, "-o", td_out,
+                "--mode", "hybrid", "--backend", "metal",
+                "--oidn", "off", "--radius", "2",
+                "--report", os.path.join(den_exr_dir, "temporal_report.json"),
+            ],
+        })
+    elif denoiser == "metalfx":
+        mfx_cmd = [
+            BLENDER_PYTHON, METALFX_DENOISE,
+            "-i", raw_exr_dir, "-o", den_exr_dir,
+            "--warmup-frames", "2",
+            "--hdr-compress", "reinhard", "--hdr-knee", "64",
+            "--volume-motion-reproj", "auto",
+            "--depth-source", "beauty",
+            "--reactive-strength", "1.0",
+            "--report-json", os.path.join(den_exr_dir, "metalfx_report.json"),
+        ]
+        if upscale_to_target:
+            if res is not None:
+                mfx_cmd += ["--output-size", f"{res[0]}x{res[1]}"]
+            else:
+                mfx_cmd += ["--scale", f"{1.0 / scale:.6f}"]
+        steps_preview.append({"label": "MetalFX 4 hardware temporal denoise (Reinhard K=64)", "cmd": mfx_cmd})
+
+    if needs_l3_upscale:
+        target_str = f"{res[0]}x{res[1]}" if res else "scene target WxH"
+        steps_preview.append({"label": f"OpenImageIO Lanczos3 32-bit float EXR upscale -> {target_str} ({den_exr_dir})"})
+
+    if temporal_mode:
+        grade_cmd_preview = [
+            blender_bin, "-b", scene_abs, "--factory-startup", "-noaudio",
+            "--python", "<tmp>/grade.py", "--python-exit-code", "1",
+            "--", "--exr-dir", den_exr_dir, "--raw-exr-dir", raw_exr_dir,
+            "--png-dir", out_abs, "--target-w", str(res[0]) if res else "<W>",
+            "--target-h", str(res[1]) if res else "<H>",
+            "--meta", "<tmp>/grade_meta.json",
+        ]
+        if not no_comp:
+            grade_cmd_preview.append("--use-comp")
+        steps_preview.append({"label": "CPU color-manage + scene compositor (e.g. HeroComp) -> AgX sRGB PNG", "cmd": grade_cmd_preview})
+
+    if mp4_abs:
+        steps_preview.append({"label": f"Encode H.264 MP4 @ {fps:g} fps -> {mp4_abs}"})
+
+    if dry_run:
+        if res is not None:
+            tw, th = res
+            rw = _even_dim(tw * scale) if abs(scale - 1.0) > 1e-4 else tw
+            rh = _even_dim(th * scale) if abs(scale - 1.0) > 1e-4 else th
+            res_desc = f"trace {rw}x{rh} -> output {tw}x{th}" if upscale_to_target else f"{rw}x{rh}"
+        else:
+            res_desc = f"scene native * {scale:.4f}" + (" -> upscaled to native" if upscale_to_target else "")
+        return {
+            "ok": True,
+            "dry_run": True,
+            "command": "anim",
+            "mode_label": "stock reference" if stock else f"preset={preset}",
+            "scene": scene_abs,
+            "scene_exists": os.path.isfile(scene_abs),
+            "output": out_abs,
+            "blender": blender_bin,
+            "binary_label": STOCK_VERIFIED_REF if stock else SUPER_VERIFIED_REF,
+            "preset": "stock" if stock else preset,
+            "device": device,
+            "details": {
+                "frames": f"{start}..{end} step {step} ({len(frames)} frames)",
+                "camera": camera or "scene active",
+                "res": res_desc,
+                "samples": samples if samples is not None else "scene default",
+                "denoiser": denoiser,
+                "exr_out": (f"{den_exr_dir} (denoised)" + (f" + {raw_exr_dir} (raw)" if keep_exr else "")) if temporal_mode else (den_exr_dir if keep_exr else "none"),
+                "mp4": f"{mp4_abs} ({fps:g} fps)" if mp4_abs else "none",
+                "progress": f"live flush every {progress_interval}s + per-frame ETA",
+            },
+            "env": applied_env,
+            "busy_processes": busy,
+            "steps": steps_preview,
+        }
+
+    _require_file(scene_abs, "Scene .blend", as_json=as_json)
+    _require_file(blender_bin, "Blender binary", as_json=as_json)
+    if temporal_mode:
+        _require_file(BLENDER_PYTHON, "Blender Python 3.13", as_json=as_json)
+        _require_file(MFX_PASSES_HOOK, "MetalFX/temporal pass hook", as_json=as_json)
+        if denoiser in ("pre-oidn", "hybrid"):
+            _require_file(TEMPORAL_DENOISE, "temporal_denoise.py", as_json=as_json)
+        elif denoiser == "metalfx":
+            _require_file(METALFX_DENOISE, "metalfx_denoise.py", as_json=as_json)
+
+    os.makedirs(out_abs, exist_ok=True)
+    t_total0 = time.perf_counter()
+
+    with tempfile.TemporaryDirectory(prefix="fast_blender_anim_") as tmpdir:
+        anim_py = os.path.join(tmpdir, "anim.py")
+        grade_py = os.path.join(tmpdir, "grade.py")
+        trace_meta_p = os.path.join(tmpdir, "trace_meta.json")
+        grade_meta_p = os.path.join(tmpdir, "grade_meta.json")
+        with open(anim_py, "w", encoding="utf-8") as fh:
+            fh.write(_BLENDER_ANIM_SCRIPT)
+        with open(grade_py, "w", encoding="utf-8") as fh:
+            fh.write(_BLENDER_GRADE_SCRIPT)
+
+        actual_raw_exr = os.path.join(out_abs, "raw_exr") if keep_exr else os.path.join(tmpdir, "raw_exr")
+        trace_cmd = [
+            blender_bin, "-b", scene_abs, "--factory-startup", "-noaudio",
+            "--python", anim_py, "--python-exit-code", "1",
+            "--",
+            "--png-dir", out_abs,
+            "--exr-dir", actual_raw_exr if temporal_mode else den_exr_dir,
+            "--meta", trace_meta_p,
+            "--mfx-hook", MFX_PASSES_HOOK,
+            "--start", str(start), "--end", str(end), "--step", str(step),
+            "--device", device,
+            "--scale", f"{scale:.6f}",
+            "--denoiser", denoiser,
+            "--progress-interval", str(progress_interval),
+        ]
+        if upscale_to_target:
+            trace_cmd.append("--upscale-to-target")
+        if camera:
+            trace_cmd += ["--camera", camera]
+        if res is not None:
+            trace_cmd += ["--res-x", str(res[0]), "--res-y", str(res[1])]
+        if samples is not None:
+            trace_cmd += ["--samples", str(samples)]
+        if keep_exr:
+            trace_cmd.append("--keep-exr")
+        if no_comp:
+            trace_cmd.append("--no-comp")
+
+        if stock and temporal_mode:
+            _log("[fast-blender] note: --stock does not support in-pass motion vectors with motion blur enabled.", as_json=as_json)
+
+        rc, tail = _run_streaming(trace_cmd, env=full_env, as_json=as_json)
+        if rc != 0 or not os.path.isfile(trace_meta_p):
+            err = f"Blender animation trace failed (exit code {rc})"
+            if tail:
+                err += "\n" + "\n".join(tail[-25:])
+            raise RuntimeError(err)
+        with open(trace_meta_p, "r", encoding="utf-8") as fh:
+            trace_meta = json.load(fh)
+
+        target_w, target_h = trace_meta["target_res"]
+        post_s = 0.0
+        steady_denoise_s = 0.0
+        upscale_s = 0.0
+        grade_meta: Optional[Dict[str, Any]] = None
+
+        if temporal_mode:
+            os.makedirs(den_exr_dir, exist_ok=True)
+            t_post0 = time.perf_counter()
+            if denoiser in ("pre-oidn", "hybrid"):
+                td_out = os.path.join(tmpdir, "den_low_exr") if needs_l3_upscale else den_exr_dir
+                os.makedirs(td_out, exist_ok=True)
+                report_p = os.path.join(den_exr_dir, "temporal_report.json")
+                td_cmd = [
+                    BLENDER_PYTHON, TEMPORAL_DENOISE,
+                    "-i", actual_raw_exr, "-o", td_out,
+                    "--mode", denoiser, "--backend", "metal",
+                    "--radius", "2", "--report", report_p,
+                ]
+                if denoiser == "pre-oidn":
+                    td_cmd += ["--oidn", "metal", "--oidn-quality", "high", "--tonemap", "karis", "--tonemap-knee", "4.0"]
+                else:
+                    td_cmd += ["--oidn", "off"]
+                _log(f"[fast-blender] running temporal_denoise.py ({denoiser}, metal)...", as_json=as_json)
+                rc, tail = _run_streaming(td_cmd, env=os.environ.copy(), as_json=as_json, echo_all=True)
+                if rc != 0:
+                    raise RuntimeError(f"temporal_denoise.py failed ({rc}):\n" + "\n".join(tail[-25:]))
+                post_s = time.perf_counter() - t_post0
+                # Exclude one-time OIDN setup from sustained throughput. Prefer full windows:
+                # the last two frames reuse cached data without reading a new neighbor.
+                with open(report_p, "r", encoding="utf-8") as fh:
+                    report = json.load(fh)
+                timings = report["frames"]
+                warm = timings[1:] or timings
+                window = 2 * report["summary"]["radius"] + 1
+                interior = [r for r in warm if len(r["window_frames"]) == window]
+                steady_denoise_s = statistics.median(r["total_ms"] for r in interior or warm) / 1000.0
+                if needs_l3_upscale:
+                    t_up0 = time.perf_counter()
+                    _log(f"[fast-blender] upscaling EXRs via Lanczos3 -> {target_w}x{target_h}...", as_json=as_json)
+                    _upscale_exr_dir_lanczos3(td_out, den_exr_dir, target_w, target_h)
+                    upscale_s = time.perf_counter() - t_up0
+            elif denoiser == "metalfx":
+                report_p = os.path.join(den_exr_dir, "metalfx_report.json")
+                mfx_cmd = [
+                    BLENDER_PYTHON, METALFX_DENOISE,
+                    "-i", actual_raw_exr, "-o", den_exr_dir,
+                    "--warmup-frames", "2",
+                    "--hdr-compress", "reinhard", "--hdr-knee", "64",
+                    "--volume-motion-reproj", "auto",
+                    "--depth-source", "beauty",
+                    "--reactive-strength", "1.0",
+                    "--report-json", report_p,
+                ]
+                if upscale_to_target:
+                    mfx_cmd += ["--output-size", f"{target_w}x{target_h}"]
+                _log("[fast-blender] running metalfx_denoise.py (Reinhard K=64)...", as_json=as_json)
+                rc, tail = _run_streaming(mfx_cmd, env=os.environ.copy(), as_json=as_json, echo_all=True)
+                if rc != 0:
+                    raise RuntimeError(f"metalfx_denoise.py failed ({rc}):\n" + "\n".join(tail[-25:]))
+                post_s = time.perf_counter() - t_post0
+                steady_denoise_s = post_s / len(frames)
+
+            # Re-apply scene color management (AgX) and optional compositor on CPU
+            grade_cmd = [
+                blender_bin, "-b", scene_abs, "--factory-startup", "-noaudio",
+                "--python", grade_py, "--python-exit-code", "1",
+                "--",
+                "--exr-dir", den_exr_dir,
+                "--raw-exr-dir", actual_raw_exr,
+                "--png-dir", out_abs,
+                "--target-w", str(target_w),
+                "--target-h", str(target_h),
+                "--meta", grade_meta_p,
+            ]
+            if not no_comp:
+                grade_cmd.append("--use-comp")
+            rc, tail = _run_streaming(grade_cmd, env=os.environ.copy(), as_json=as_json)
+            if rc != 0 or not os.path.isfile(grade_meta_p):
+                raise RuntimeError(f"Color grading failed ({rc}):\n" + "\n".join(tail[-25:]))
+            with open(grade_meta_p, "r", encoding="utf-8") as fh:
+                grade_meta = json.load(fh)
+
+    if mp4_abs:
+        _log(f"[fast-blender] encoding MP4 ({fps:g} fps) -> {mp4_abs}...", as_json=as_json)
+        _encode_mp4(out_abs, frames, mp4_abs, fps)
+
+    total_wall_s = time.perf_counter() - t_total0
+    post_per_f = steady_denoise_s + (upscale_s + (grade_meta["grade_s"] if grade_meta else 0.0)) / len(frames)
+    steady_eff_spf = trace_meta["steady_wall_med_s"] + post_per_f
+    summary = {
+        "ok": True,
+        "preset": "stock" if stock else preset,
+        "binary": blender_bin,
+        "scene": scene_abs,
+        "out_dir": out_abs,
+        "exr_dir": den_exr_dir if (temporal_mode or keep_exr) else None,
+        "raw_exr_dir": os.path.join(out_abs, "raw_exr") if (temporal_mode and keep_exr) else None,
+        "mp4": mp4_abs,
+        "fps": fps if mp4_abs else None,
+        "frames": frames,
+        "render_res": trace_meta["render_res"],
+        "target_res": trace_meta["target_res"],
+        "samples": trace_meta["samples"],
+        "denoiser": denoiser,
+        "device": device,
+        "trace_total_s": trace_meta["total_wall_s"],
+        "f1_ren_s": trace_meta["f1_ren_s"],
+        "steady_ren_med_s": trace_meta["steady_ren_med_s"],
+        "steady_wall_med_s": trace_meta["steady_wall_med_s"],
+        "steady_denoise_s": round(steady_denoise_s, 4),
+        "denoise_s": round(post_s, 4),
+        "upscale_s": round(upscale_s, 4),
+        "grade": grade_meta,
+        "steady_effective_spf": round(steady_eff_spf, 4),
+        "est_10s_24fps_s": round(steady_eff_spf * 240.0, 2),
+        "total_wall_s": round(total_wall_s, 4),
+        "records": trace_meta["records"],
+        "env": applied_env,
+    }
+    report_out = os.path.join(out_abs, "fast_blender_anim.json")
+    with open(report_out, "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, indent=2)
+    return summary
+
+
+def cmd_anim(args: argparse.Namespace) -> int:
+    res = _parse_wh(args.res, "--res") if args.res else None
+    result = _execute_anim(
+        scene_path=args.scene,
+        out_dir=args.output,
+        start=args.start,
+        end=args.end,
+        step=args.step,
+        preset=args.preset,
+        device=args.device,
+        camera=args.camera,
+        res=res,
+        scale_override=args.scale,
+        samples_override=args.samples,
+        denoiser_override=args.denoiser,
+        no_comp=args.no_comp,
+        mp4_path=args.mp4,
+        fps=args.fps,
+        keep_exr=args.keep_exr,
+        strict_stock_rr=args.strict_stock_rr,
+        stock=args.stock,
+        progress_interval=args.progress_interval,
+        allow_busy=args.allow_busy,
+        dry_run=args.dry_run,
+        as_json=args.json,
+    )
+    if args.dry_run:
+        return _emit_dry_run(result, as_json=args.json)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        rw, rh = result["render_res"]
+        tw, th = result["target_res"]
+        res_s = f"{rw}x{rh}->{tw}x{th}" if (rw, rh) != (tw, th) else f"{tw}x{th}"
+        print(
+            f"DONE [{result['preset']}] {len(result['frames'])} frames -> {result['out_dir']} | "
+            f"{res_s} {result['samples']} spp denoiser={result['denoiser']} | "
+            f"steady={result['steady_effective_spf']:.2f} seconds per frame "
+            f"(10s@24fps ~{_fmt_duration(result['est_10s_24fps_s'])}) | "
+            f"total={_fmt_duration(result['total_wall_s'])}"
+        )
+        if result.get("exr_dir"):
+            print(f"  Linear EXRs : {result['exr_dir']}")
+        if result.get("mp4"):
+            print(f"  MP4         : {result['mp4']}")
+    return EXIT_OK
+
+
+def cmd_contact_sheet(args: argparse.Namespace) -> int:
+    tw, th = _parse_wh(args.tile_size, "--tile-size")
+    scene_abs = os.path.abspath(os.path.expanduser(args.scene))
+    out_abs = os.path.abspath(os.path.expanduser(args.output))
+    blender_bin = select_blender_binary(args.stock)
+    full_env, applied_env = build_env(args.preset, device=args.device, stock=args.stock, mblur_vector=False)
+    busy = guard_gpu_idle(allow_busy=args.allow_busy, dry_run=args.dry_run, as_json=args.json)
+
+    script_args = [
+        "--tile-dir", args.keep_tiles or "<tmp>/tiles",
+        "--meta", "<tmp>/meta.json",
+        "--device", args.device,
+        "--samples", str(args.samples),
+        "--tile-w", str(tw),
+        "--tile-h", str(th),
+        "--progress-interval", str(args.progress_interval),
+    ]
+    if args.cameras:
+        script_args += ["--cameras", args.cameras]
+    if args.frame is not None:
+        script_args += ["--frame", str(args.frame)]
+    if args.clay:
+        script_args.append("--clay")
+
+    if args.dry_run:
+        cmd_prev = [
+            blender_bin, "-b", scene_abs, "--factory-startup", "-noaudio",
+            "--python", "<tmp>/contact.py", "--python-exit-code", "1",
+            "--", *script_args,
+        ]
+        payload = {
+            "ok": True,
+            "dry_run": True,
+            "command": "contact-sheet",
+            "mode_label": ("clay silhouette " if args.clay else "") + ("stock" if args.stock else f"preset={args.preset}"),
+            "scene": scene_abs,
+            "scene_exists": os.path.isfile(scene_abs),
+            "output": out_abs,
+            "blender": blender_bin,
+            "binary_label": STOCK_VERIFIED_REF if args.stock else SUPER_VERIFIED_REF,
+            "preset": "stock" if args.stock else args.preset,
+            "device": args.device,
+            "details": {
+                "cameras": args.cameras or "auto 4-angle orbit (0, +45, +135, high +90)",
+                "frame": args.frame if args.frame is not None else "scene current",
+                "tiles": f"2x2 of {tw}x{th} -> {tw*2+2}x{th*2+2} grid",
+                "samples": args.samples,
+                "clay": "ON (neutral matte gray + volumes hidden)" if args.clay else "OFF",
+            },
+            "env": applied_env,
+            "busy_processes": busy,
+            "steps": [
+                {"label": "Persistent 4-tile Cycles render (single BVH/PSO load, read-only .blend)", "cmd": cmd_prev},
+                {"label": f"Stamp camera labels & stitch 2x2 PNG -> {out_abs}"},
+            ],
+        }
+        return _emit_dry_run(payload, as_json=args.json)
+
+    _ensure_blender_python("2x2 contact-sheet label stamping and stitching")
+    _require_file(scene_abs, "Scene .blend", as_json=args.json)
+    _require_file(blender_bin, "Blender binary", as_json=args.json)
+
+    with tempfile.TemporaryDirectory(prefix="fast_blender_sheet_") as tmpdir:
+        script_p = os.path.join(tmpdir, "contact.py")
+        meta_p = os.path.join(tmpdir, "meta.json")
+        tile_dir = os.path.abspath(os.path.expanduser(args.keep_tiles)) if args.keep_tiles else os.path.join(tmpdir, "tiles")
+        with open(script_p, "w", encoding="utf-8") as fh:
+            fh.write(_BLENDER_CONTACT_SCRIPT)
+        real_args = [
+            tile_dir if a == "<tmp>/tiles" else (meta_p if a == "<tmp>/meta.json" else a)
+            for a in script_args
+        ]
+        cmd = [
+            blender_bin, "-b", scene_abs, "--factory-startup", "-noaudio",
+            "--python", script_p, "--python-exit-code", "1",
+            "--", *real_args,
+        ]
+        t0 = time.perf_counter()
+        rc, tail = _run_streaming(cmd, env=full_env, as_json=args.json)
+        if rc != 0 or not os.path.isfile(meta_p):
+            raise RuntimeError(f"contact-sheet render failed ({rc}):\n" + "\n".join(tail[-25:]))
+        with open(meta_p, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        tiles = [(t["path"], t["label"]) for t in meta["tiles"]]
+        _stitch_contact_sheet_oiio(tiles, out_abs)
+        wall_s = time.perf_counter() - t0
+        meta["ok"] = True
+        meta["output"] = out_abs
+        meta["out_bytes"] = os.path.getsize(out_abs) if os.path.isfile(out_abs) else 0
+        meta["wall_s"] = round(wall_s, 4)
+        meta["preset"] = "stock" if args.stock else args.preset
+
+    if args.json:
+        print(json.dumps(meta, indent=2))
+    else:
+        print(
+            f"DONE [contact-sheet{' clay' if args.clay else ''}] {out_abs} "
+            f"({_fmt_bytes(meta['out_bytes'])}) | {len(meta['tiles'])} tiles {tw}x{th} "
+            f"@ {args.samples} spp | total={_fmt_duration(meta['wall_s'])}"
+        )
+    return EXIT_OK
+
+
+def cmd_daemon(argv: List[str]) -> int:
+    """Clean passthrough to daemon/client.py, injecting patched Blender + preset env on `start`."""
+    if not argv or argv[0] in ("-h", "--help"):
+        print(
+            textwrap.dedent(
+                f"""\
+                usage: fast-blender daemon [--preset PRESET] [--stock] [--strict-stock-rr]
+                                           [--allow-busy] [--dry-run] <client.py subcommand ...>
+
+                Clean passthrough to {DAEMON_CLIENT}.
+                On `daemon start`, automatically sets `--blender` to patched Blender
+                and exports the chosen verified preset's CYCLES_* environment variables.
+
+                Wrapper options (stripped before passing through to client.py):
+                  --preset PRESET    Verified preset env vars for `start` (default: hero)
+                                     Choices: {', '.join(PRESETS.keys())}
+                  --stock            Use stock reference binary with clean env on `start`
+                  --strict-stock-rr  Disable CYCLES_VOL_SHADOW_RR on `start`
+                  --allow-busy       Bypass active-Blender GPU check on `start`
+                  --dry-run          Print exact command & env without launching
+
+                Common workflow:
+                  fast-blender daemon start --blend scene.blend --preset hero --warm
+                  fast-blender daemon render --out /tmp/preview.png --samples 32
+                  fast-blender daemon retone --out /tmp/bright.png --exposure 0.5
+                  fast-blender daemon stop
+                """
+            )
+        )
+        if os.path.isfile(DAEMON_CLIENT):
+            res = subprocess.run([sys.executable, DAEMON_CLIENT, "--help"], capture_output=True, text=True)
+            if res.stdout:
+                print("--- daemon/client.py --help ---")
+                print(res.stdout.rstrip())
+        return EXIT_OK
+
+    preset = "hero"
+    stock = False
+    strict_stock_rr = False
+    allow_busy = False
+    dry_run = False
+    passthrough: List[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--preset":
+            if i + 1 >= len(argv):
+                print("ERROR: --preset requires a value", file=sys.stderr)
+                return EXIT_USAGE
+            preset = argv[i + 1]
+            if preset not in PRESETS:
+                print(f"ERROR: Unknown preset {preset!r}. Choices: {', '.join(PRESETS.keys())}", file=sys.stderr)
+                return EXIT_USAGE
+            i += 2
+        elif tok.startswith("--preset="):
+            preset = tok.split("=", 1)[1]
+            if preset not in PRESETS:
+                print(f"ERROR: Unknown preset {preset!r}. Choices: {', '.join(PRESETS.keys())}", file=sys.stderr)
+                return EXIT_USAGE
+            i += 1
+        elif tok == "--stock":
+            stock = True
+            i += 1
+        elif tok == "--strict-stock-rr":
+            strict_stock_rr = True
+            i += 1
+        elif tok == "--allow-busy":
+            allow_busy = True
+            i += 1
+        elif tok == "--dry-run":
+            dry_run = True
+            i += 1
+        else:
+            passthrough.append(tok)
+            i += 1
+
+    # Detect subcommand name (first non-option token after any global --socket/--timeout/--json)
+    subcmd = None
+    j = 0
+    while j < len(passthrough):
+        t = passthrough[j]
+        if t in ("--socket", "--timeout"):
+            j += 2
+            continue
+        if t.startswith(("--socket=", "--timeout=")) or t == "--json":
+            j += 1
+            continue
+        if not t.startswith("-"):
+            subcmd = t
+        break
+
+    as_json = "--json" in passthrough
+    has_help = any(t in ("-h", "--help") for t in passthrough)
+    is_start = (subcmd == "start" and not has_help)
+
+    device = "METAL"
+    for idx, t in enumerate(passthrough):
+        if t == "--device" and idx + 1 < len(passthrough):
+            device = passthrough[idx + 1].upper()
+        elif t.startswith("--device="):
+            device = t.split("=", 1)[1].upper()
+
+    has_explicit_blender = any(t == "--blender" or t.startswith("--blender=") for t in passthrough)
+    blender_bin = select_blender_binary(stock)
+    cmd = [sys.executable, DAEMON_CLIENT, *passthrough]
+    if is_start and not has_explicit_blender:
+        cmd.extend(["--blender", blender_bin])
+
+    if is_start:
+        full_env, applied_env = build_env(preset, device=device, stock=stock, strict_stock_rr=strict_stock_rr)
+        full_env["BLENDER_BIN"] = blender_bin
+        busy = guard_gpu_idle(allow_busy=allow_busy, dry_run=dry_run, as_json=as_json)
+    else:
+        full_env = os.environ.copy()
+        applied_env = None
+        busy = find_running_blender_processes() if dry_run else []
+
+    if dry_run:
+        payload: Dict[str, Any] = {
+            "ok": True,
+            "dry_run": True,
+            "command": f"daemon {subcmd or ''}".strip(),
+            "mode_label": ("stock" if stock else f"preset={preset}") if is_start else "passthrough",
+            "blender": blender_bin if is_start else None,
+            "binary_label": (STOCK_VERIFIED_REF if stock else SUPER_VERIFIED_REF) if is_start else "",
+            "preset": ("stock" if stock else preset) if is_start else None,
+            "device": device if is_start else None,
+            "env": applied_env,
+            "busy_processes": busy,
+            "steps": [{"label": "Invoke daemon/client.py", "cmd": cmd}],
+        }
+        return _emit_dry_run(payload, as_json=as_json)
+
+    _require_file(DAEMON_CLIENT, "daemon/client.py", as_json=as_json)
+    res = subprocess.run(cmd, env=full_env)
+    return res.returncode
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    mode = args.mode
+    preset = args.preset or ("hero" if mode == "still" else "anim-crisp")
+    if preset not in PRESETS:
+        raise ValueError(f"Unknown preset {preset!r}. Choices: {', '.join(PRESETS.keys())}")
+    if mode == "anim" and (args.start is None or args.end is None):
+        raise ValueError("--mode anim requires both --start and --end")
+    res = _parse_wh(args.res, "--res") if args.res else None
+
+    scene_abs = os.path.abspath(os.path.expanduser(args.scene))
+    out_abs = os.path.abspath(os.path.expanduser(args.output))
+    busy = guard_gpu_idle(allow_busy=args.allow_busy, dry_run=args.dry_run, as_json=args.json)
+
+    if args.dry_run:
+        if mode == "still":
+            stock_plan = _execute_render(
+                scene_path=scene_abs,
+                out_path=os.path.join(out_abs, "stock.png"),
+                preset="exact",
+                device=args.device,
+                frame=args.frame,
+                camera=args.camera,
+                res=res,
+                scale=args.scale or 1.0,
+                samples=args.stock_samples if args.stock_samples is not None else args.samples,
+                denoise="keep",
+                no_comp=args.no_comp,
+                strict_stock_rr=False,
+                stock=True,
+                exr_path=None,
+                progress_interval=args.progress_interval,
+                allow_busy=True,
+                dry_run=True,
+                as_json=args.json,
+            )
+            custom_plan = _execute_render(
+                scene_path=scene_abs,
+                out_path=os.path.join(out_abs, f"custom_{preset}.png"),
+                preset=preset,
+                device=args.device,
+                frame=args.frame,
+                camera=args.camera,
+                res=res,
+                scale=args.scale or 1.0,
+                samples=args.samples,
+                denoise="keep",
+                no_comp=args.no_comp,
+                strict_stock_rr=args.strict_stock_rr,
+                stock=False,
+                exr_path=None,
+                progress_interval=args.progress_interval,
+                allow_busy=True,
+                dry_run=True,
+                as_json=args.json,
+            )
+        else:
+            stock_plan = _execute_anim(
+                scene_path=scene_abs,
+                out_dir=os.path.join(out_abs, "stock"),
+                start=args.start,
+                end=args.end,
+                step=args.step,
+                preset="anim-exact",
+                device=args.device,
+                camera=args.camera,
+                res=res,
+                scale_override=args.scale,
+                samples_override=args.stock_samples,
+                denoiser_override="oidn",
+                no_comp=args.no_comp,
+                mp4_path=None,
+                fps=args.fps,
+                keep_exr=False,
+                strict_stock_rr=False,
+                stock=True,
+                progress_interval=args.progress_interval,
+                allow_busy=True,
+                dry_run=True,
+                as_json=args.json,
+            )
+            custom_plan = _execute_anim(
+                scene_path=scene_abs,
+                out_dir=os.path.join(out_abs, f"custom_{preset}"),
+                start=args.start,
+                end=args.end,
+                step=args.step,
+                preset=preset,
+                device=args.device,
+                camera=args.camera,
+                res=res,
+                scale_override=args.scale,
+                samples_override=args.samples,
+                denoiser_override=args.denoiser,
+                no_comp=args.no_comp,
+                mp4_path=None,
+                fps=args.fps,
+                keep_exr=False,
+                strict_stock_rr=args.strict_stock_rr,
+                stock=False,
+                progress_interval=args.progress_interval,
+                allow_busy=True,
+                dry_run=True,
+                as_json=args.json,
+            )
+        steps = [
+            {"label": f"Run A — Stock ({STOCK_VERIFIED_REF})", "cmd": stock_plan["steps"][0].get("cmd")},
+            {"label": f"Run B — Custom {preset} ({SUPER_VERIFIED_REF})", "cmd": custom_plan["steps"][0].get("cmd")},
+        ]
+        for extra in custom_plan["steps"][1:]:
+            steps.append({"label": f"Run B post — {extra['label']}", "cmd": extra.get("cmd")})
+        steps.append({"label": "Compute PSNR / MAE / luma delta / NaN check & write compare_report.json"})
+        if args.split_png:
+            steps.append({"label": f"Generate labeled side-by-side PNG -> {os.path.join(out_abs, 'split.png')}"})
+        if args.split_mp4 and mode == "anim":
+            steps.append({"label": f"Generate labeled side-by-side MP4 -> {os.path.join(out_abs, 'split.mp4')}"})
+
+        payload = {
+            "ok": True,
+            "dry_run": True,
+            "command": "compare",
+            "mode_label": f"{mode}: stock vs {preset}",
+            "scene": scene_abs,
+            "scene_exists": os.path.isfile(scene_abs),
+            "output": out_abs,
+            "blender": f"{STOCK_BLENDER} vs {SUPER_BLENDER}",
+            "binary_label": f"{STOCK_VERIFIED_REF} vs {SUPER_VERIFIED_REF}",
+            "preset": preset,
+            "device": args.device,
+            "details": {
+                "mode": mode,
+                "split": f"png={'yes' if args.split_png else 'no'}, mp4={'yes' if (args.split_mp4 and mode == 'anim') else 'no'}",
+            },
+            "env": custom_plan["env"],
+            "busy_processes": busy,
+            "steps": steps,
+        }
+        return _emit_dry_run(payload, as_json=args.json)
+
+    _ensure_blender_python("PSNR/MAE image comparison and split-screen rendering")
+    _require_file(scene_abs, "Scene .blend", as_json=args.json)
+    os.makedirs(out_abs, exist_ok=True)
+
+    if mode == "still":
+        stock_png = os.path.join(out_abs, "stock.png")
+        custom_png = os.path.join(out_abs, f"custom_{preset}.png")
+        _log("[fast-blender] compare 1/2: rendering STOCK reference...", as_json=args.json)
+        s_res = _execute_render(
+            scene_path=scene_abs,
+            out_path=stock_png,
+            preset="exact",
+            device=args.device,
+            frame=args.frame,
+            camera=args.camera,
+            res=res,
+            scale=args.scale or 1.0,
+            samples=args.stock_samples if args.stock_samples is not None else args.samples,
+            denoise="keep",
+            no_comp=args.no_comp,
+            strict_stock_rr=False,
+            stock=True,
+            exr_path=None,
+            progress_interval=args.progress_interval,
+            allow_busy=args.allow_busy,
+            dry_run=False,
+            as_json=args.json,
+        )
+        _log(f"[fast-blender] compare 2/2: rendering CUSTOM ({preset})...", as_json=args.json)
+        c_res = _execute_render(
+            scene_path=scene_abs,
+            out_path=custom_png,
+            preset=preset,
+            device=args.device,
+            frame=args.frame,
+            camera=args.camera,
+            res=res,
+            scale=args.scale or 1.0,
+            samples=args.samples,
+            denoise="keep",
+            no_comp=args.no_comp,
+            strict_stock_rr=args.strict_stock_rr,
+            stock=False,
+            exr_path=None,
+            progress_interval=args.progress_interval,
+            allow_busy=args.allow_busy,
+            dry_run=False,
+            as_json=args.json,
+        )
+        metrics = _compute_image_metrics(stock_png, custom_png)
+        st = float(s_res["render_s"])
+        ct = float(c_res["render_s"])
+        speedup = st / max(1e-6, ct)
+        split_png_out = None
+        if args.split_png:
+            split_png_out = os.path.join(out_abs, "split.png")
+            _make_side_by_side_png(
+                stock_png,
+                custom_png,
+                split_png_out,
+                f"STOCK {st:.1f}s",
+                f"{preset} {ct:.1f}s ({speedup:.2f}x | {metrics['psnr_db']:.1f} dB)",
+            )
+        report = {
+            "ok": True,
+            "mode": "still",
+            "scene": scene_abs,
+            "preset": preset,
+            "device": args.device,
+            "stock": {"render_s": st, "wall_s": s_res["wall_s"], "samples": s_res["samples"], "out": stock_png},
+            "custom": {"render_s": ct, "wall_s": c_res["wall_s"], "samples": c_res["samples"], "out": custom_png},
+            "speedup": round(speedup, 2),
+            "saved_s": round(st - ct, 2),
+            "clip_10s_24fps": {"stock_s": round(st * 240.0, 1), "custom_s": round(ct * 240.0, 1)},
+            "metrics": metrics,
+            "split_png": split_png_out,
+        }
+    else:
+        stock_dir = os.path.join(out_abs, "stock")
+        custom_dir = os.path.join(out_abs, f"custom_{preset}")
+        _log("[fast-blender] compare 1/2: rendering STOCK animation...", as_json=args.json)
+        s_res = _execute_anim(
+            scene_path=scene_abs,
+            out_dir=stock_dir,
+            start=args.start,
+            end=args.end,
+            step=args.step,
+            preset="anim-exact",
+            device=args.device,
+            camera=args.camera,
+            res=res,
+            scale_override=args.scale,
+            samples_override=args.stock_samples,
+            denoiser_override="oidn",
+            no_comp=args.no_comp,
+            mp4_path=None,
+            fps=args.fps,
+            keep_exr=False,
+            strict_stock_rr=False,
+            stock=True,
+            progress_interval=args.progress_interval,
+            allow_busy=args.allow_busy,
+            dry_run=False,
+            as_json=args.json,
+        )
+        _log(f"[fast-blender] compare 2/2: rendering CUSTOM ({preset}) animation...", as_json=args.json)
+        c_res = _execute_anim(
+            scene_path=scene_abs,
+            out_dir=custom_dir,
+            start=args.start,
+            end=args.end,
+            step=args.step,
+            preset=preset,
+            device=args.device,
+            camera=args.camera,
+            res=res,
+            scale_override=args.scale,
+            samples_override=args.samples,
+            denoiser_override=args.denoiser,
+            no_comp=args.no_comp,
+            mp4_path=None,
+            fps=args.fps,
+            keep_exr=False,
+            strict_stock_rr=args.strict_stock_rr,
+            stock=False,
+            progress_interval=args.progress_interval,
+            allow_busy=args.allow_busy,
+            dry_run=False,
+            as_json=args.json,
+        )
+        frames = s_res["frames"]
+        per_frame = []
+        for f in frames:
+            sp = os.path.join(stock_dir, f"frame_{f:04d}.png")
+            cp = os.path.join(custom_dir, f"frame_{f:04d}.png")
+            if os.path.isfile(sp) and os.path.isfile(cp):
+                m = _compute_image_metrics(sp, cp)
+                m["frame"] = f
+                per_frame.append(m)
+        mean_psnr = round(float(statistics.mean(m["psnr_db"] for m in per_frame)), 2) if per_frame else 0.0
+        mean_mae = round(float(statistics.mean(m["mae"] for m in per_frame)), 5) if per_frame else 0.0
+        mean_luma = round(float(statistics.mean(m["luma_delta_pct"] for m in per_frame)), 2) if per_frame else 0.0
+        nan_test = sum(m["nan_inf_test"] for m in per_frame)
+        verdict = (
+            "Very high similarity (50 dB or more)" if mean_psnr >= 50.0 else
+            "High similarity (39–50 dB)" if mean_psnr >= 39.0 else
+            "Check fine detail (35–39 dB)" if mean_psnr >= 35.0 else
+            "Noticeable difference — inspect visually"
+        )
+        metrics = {
+            "psnr_db": mean_psnr,
+            "mae": mean_mae,
+            "luma_delta_pct": mean_luma,
+            "nan_inf_test": nan_test,
+            "verdict": verdict,
+            "per_frame": per_frame,
+        }
+        st_spf = float(s_res["steady_effective_spf"])
+        ct_spf = float(c_res["steady_effective_spf"])
+        speedup = st_spf / max(1e-6, ct_spf)
+        total_speedup = float(s_res["total_wall_s"]) / max(1e-6, float(c_res["total_wall_s"]))
+
+        mid_f = frames[len(frames) // 2]
+        split_png_out = None
+        if args.split_png:
+            split_png_out = os.path.join(out_abs, "split.png")
+            _make_side_by_side_png(
+                os.path.join(stock_dir, f"frame_{mid_f:04d}.png"),
+                os.path.join(custom_dir, f"frame_{mid_f:04d}.png"),
+                split_png_out,
+                f"STOCK F{mid_f} {st_spf:.1f} seconds per frame",
+                f"{preset} F{mid_f} {ct_spf:.1f} seconds per frame ({speedup:.2f}x | {mean_psnr:.1f} dB)",
+            )
+        split_mp4_out = None
+        if args.split_mp4:
+            split_mp4_out = os.path.join(out_abs, "split.mp4")
+            with tempfile.TemporaryDirectory(prefix="fast_blender_split_") as sdir:
+                for f in frames:
+                    _make_side_by_side_png(
+                        os.path.join(stock_dir, f"frame_{f:04d}.png"),
+                        os.path.join(custom_dir, f"frame_{f:04d}.png"),
+                        os.path.join(sdir, f"frame_{f:04d}.png"),
+                        f"STOCK F{f} {st_spf:.1f} seconds per frame",
+                        f"{preset} F{f} {ct_spf:.1f} seconds per frame ({speedup:.2f}x)",
+                    )
+                _encode_mp4(sdir, frames, split_mp4_out, args.fps)
+
+        report = {
+            "ok": True,
+            "mode": "anim",
+            "scene": scene_abs,
+            "preset": preset,
+            "device": args.device,
+            "frames": frames,
+            "stock": {"steady_spf": st_spf, "total_wall_s": s_res["total_wall_s"], "samples": s_res["samples"], "dir": stock_dir},
+            "custom": {"steady_spf": ct_spf, "total_wall_s": c_res["total_wall_s"], "samples": c_res["samples"], "denoiser": c_res["denoiser"], "dir": custom_dir},
+            "speedup": round(speedup, 2),
+            "total_speedup": round(total_speedup, 2),
+            "clip_10s_24fps": {"stock_s": round(st_spf * 240.0, 1), "custom_s": round(ct_spf * 240.0, 1)},
+            "metrics": metrics,
+            "split_png": split_png_out,
+            "split_mp4": split_mp4_out,
+        }
+
+    report_path = os.path.join(out_abs, "compare_report.json")
+    with open(report_path, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2)
+    report["report"] = report_path
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        c10 = report["clip_10s_24fps"]
+        m = report["metrics"]
+        print(f"COMPARE [{mode}] Stock vs {preset} ({args.device})")
+        if mode == "still":
+            print(f"  Stock          : {_fmt_duration(report['stock']['render_s'])} ({report['stock']['samples']} spp)")
+            print(f"  Custom         : {_fmt_duration(report['custom']['render_s'])} ({report['custom']['samples']} spp)")
+            print(f"  Speedup        : {report['speedup']:.2f}x faster (saved {_fmt_duration(report['saved_s'])})")
+        else:
+            print(f"  Stock steady   : {report['stock']['steady_spf']:.2f} seconds per frame  (total {_fmt_duration(report['stock']['total_wall_s'])}, {report['stock']['samples']} spp)")
+            print(f"  Custom steady  : {report['custom']['steady_spf']:.2f} seconds per frame  (total {_fmt_duration(report['custom']['total_wall_s'])}, {report['custom']['samples']} spp, {report['custom']['denoiser']})")
+            print(f"  Speedup        : {report['speedup']:.2f}x steady ({report['total_speedup']:.2f}x batch total)")
+        print(f"  10s @ 24fps    : {_fmt_duration(c10['stock_s'])} stock  ->  {_fmt_duration(c10['custom_s'])} custom")
+        print(f"  Image match    : {m['psnr_db']:.2f} dB PSNR | MAE {m['mae']:.5f} | luma {m['luma_delta_pct']:+.2f}% | NaN/Inf {m['nan_inf_test']} — {m['verdict']}")
+        if report.get("split_png"):
+            print(f"  Split PNG      : {report['split_png']}")
+        if report.get("split_mp4"):
+            print(f"  Split MP4      : {report['split_mp4']}")
+        print(f"  Report JSON    : {report_path}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Argument parser
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="fast-blender",
+        description="Agent CLI for the verified Apple M5 Ultra custom Blender 5.4 stack (Blender ea53f332036 + fast-blender patch).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent(
+            """\
+            Verified presets:
+              exact         Reference still (1.7-2.0x vs stock; --strict-stock-rr disables shadow RR)
+              hero*         High-fidelity still (3.5-5.1x vs stock; default for `render` & `daemon start`)
+              anim-exact    Reference persistent animation (~2.0x vs stock)
+              anim-quality  Full-sample persistent animation w/ caches + OIDN (~7.8x on cloud benchmark)
+              anim-crisp*   Persistent 32 spp + in-pass motion vectors + Metal pre-oidn (~17.8x on cloud benchmark; default)
+              anim-fast     Persistent 16 spp + in-pass motion vectors + Metal pre-oidn (~18.8x)
+              anim-turbo    1.5x upscale (0.6667x trace, 24 spp, pre-oidn L3 or --denoiser metalfx; ~22.7x)
+
+            Examples:
+              fast-blender info
+              fast-blender contact-sheet scene.blend -o /tmp/sheet.png --clay
+              fast-blender daemon start --blend scene.blend --preset hero --warm
+              fast-blender render scene.blend -o /tmp/hero.png --preset hero --frame 24
+              fast-blender anim scene.blend --start 1 --end 48 -o /tmp/frames --mp4 /tmp/out.mp4
+              fast-blender compare scene.blend -o /tmp/ab --mode still --frame 24 --split-png
+            """
+        ),
+    )
+    p.add_argument("--version", action="version", version=f"fast-blender {VERSION}")
+    sub = p.add_subparsers(dest="subcommand", metavar="COMMAND")
+
+    # info
+    pi = sub.add_parser("info", help="Show binaries, versions, verified preset table, and GPU status")
+    pi.add_argument("--json", action="store_true", help="Output JSON")
+    pi.set_defaults(func=cmd_info)
+
+    # render
+    pr = sub.add_parser("render", help="Render a single frame with live flushed progress lines")
+    pr.add_argument("scene", help="Path to input .blend file (opened read-only)")
+    pr.add_argument("-o", "--output", required=True, help="Output image path (PNG/JPEG/WEBP/EXR)")
+    pr.add_argument("--preset", choices=STILL_PRESETS, default="hero", help="Verified preset (default: hero)")
+    pr.add_argument("--frame", type=int, default=None, help="Frame number to render")
+    pr.add_argument("--camera", default=None, help="Camera object name override")
+    pr.add_argument("--res", default=None, help="Resolution WxH (e.g. 1920x1080)")
+    pr.add_argument("--scale", type=float, default=1.0, help="Resolution scale factor (default: 1.0)")
+    pr.add_argument("--samples", type=int, default=None, help="Cycles sample count override")
+    pr.add_argument("--device", choices=VALID_DEVICES, default="METAL", help="Cycles device (default: METAL)")
+    pr.add_argument("--denoise", choices=("keep", "on", "off"), default="keep", help="Cycles OIDN setting (default: keep)")
+    pr.add_argument("--no-comp", action="store_true", help="Disable scene compositor")
+    pr.add_argument("--exr", default=None, help="Also write 32-bit float linear EXR to this path")
+    pr.add_argument("--strict-stock-rr", action="store_true", help="Disable CYCLES_VOL_SHADOW_RR for exact pixel baselines")
+    pr.add_argument("--stock", action="store_true", help="Use stock reference binary with clean stock env")
+    pr.add_argument("--progress-interval", type=float, default=2.0, help="Progress flush interval in seconds (default: 2.0)")
+    pr.add_argument("--allow-busy", action="store_true", help="Run even if another Blender process is active")
+    pr.add_argument("--dry-run", action="store_true", help="Print planned command and env without running")
+    pr.add_argument("--json", action="store_true", help="Emit JSON summary to stdout (progress goes to stderr)")
+    pr.set_defaults(func=cmd_render)
+
+    # anim
+    pa = sub.add_parser("anim", help="Render a persistent multi-frame animation (+ optional temporal denoising & MP4)")
+    pa.add_argument("scene", help="Path to input .blend file (opened read-only)")
+    pa.add_argument("--start", type=int, required=True, help="Start frame (inclusive)")
+    pa.add_argument("--end", type=int, required=True, help="End frame (inclusive)")
+    pa.add_argument("--step", type=int, default=1, help="Frame step (default: 1)")
+    pa.add_argument("-o", "--output", required=True, help="Output directory for graded PNGs (and exr/ linear EXRs)")
+    pa.add_argument("--preset", choices=ANIM_PRESETS, default="anim-crisp", help="Verified animation preset (default: anim-crisp)")
+    pa.add_argument("--camera", default=None, help="Camera object name override")
+    pa.add_argument("--res", default=None, help="Target output resolution WxH (e.g. 1920x1080)")
+    pa.add_argument("--scale", type=float, default=None, help="Trace scale override (anim-turbo defaults to 0.6667 -> upscaled)")
+    pa.add_argument("--samples", type=int, default=None, help="Cycles sample count override")
+    pa.add_argument("--device", choices=VALID_DEVICES, default="METAL", help="Cycles device (default: METAL)")
+    pa.add_argument("--denoiser", choices=VALID_DENOISERS, default=None, help="Denoiser override (defaults to preset)")
+    pa.add_argument("--no-comp", action="store_true", help="Skip custom compositor tree when grading (still applies scene AgX)")
+    pa.add_argument("--mp4", default=None, help="Encode graded PNGs to H.264 MP4 at this path")
+    pa.add_argument("--fps", type=float, default=24.0, help="MP4 frame rate (default: 24)")
+    pa.add_argument("--keep-exr", action="store_true", help="Keep raw multi-layer source EXRs (or save EXRs for oidn/none)")
+    pa.add_argument("--strict-stock-rr", action="store_true", help="Disable CYCLES_VOL_SHADOW_RR for exact pixel baselines")
+    pa.add_argument("--stock", action="store_true", help="Use stock reference binary with clean stock env")
+    pa.add_argument("--progress-interval", type=float, default=2.0, help="Progress flush interval in seconds (default: 2.0)")
+    pa.add_argument("--allow-busy", action="store_true", help="Run even if another Blender process is active")
+    pa.add_argument("--dry-run", action="store_true", help="Print planned commands and env without running")
+    pa.add_argument("--json", action="store_true", help="Emit JSON summary to stdout (progress goes to stderr)")
+    pa.set_defaults(func=cmd_anim)
+
+    # contact-sheet
+    pc = sub.add_parser("contact-sheet", help="Render a fast persistent 2x2 multi-angle preview sheet")
+    pc.add_argument("scene", help="Path to input .blend file (opened read-only)")
+    pc.add_argument("-o", "--output", required=True, help="Output 2x2 grid PNG path")
+    pc.add_argument("--preset", choices=STILL_PRESETS, default="hero", help="Verified preset (default: hero)")
+    pc.add_argument("--cameras", default=None, help="Comma-separated camera names (up to 4); default auto 4-angle orbit")
+    pc.add_argument("--frame", type=int, default=None, help="Frame number to preview")
+    pc.add_argument("--samples", type=int, default=16, help="Samples per tile (default: 16)")
+    pc.add_argument("--tile-size", default="640x360", help="Tile resolution WxH (default: 640x360)")
+    pc.add_argument("--clay", action="store_true", help="Neutral matte gray override + hide volumes for fast silhouette checks")
+    pc.add_argument("--device", choices=VALID_DEVICES, default="METAL", help="Cycles device (default: METAL)")
+    pc.add_argument("--keep-tiles", default=None, help="Optional directory to keep individual tile PNGs")
+    pc.add_argument("--stock", action="store_true", help="Use stock reference binary")
+    pc.add_argument("--progress-interval", type=float, default=2.0, help="Progress flush interval in seconds (default: 2.0)")
+    pc.add_argument("--allow-busy", action="store_true", help="Run even if another Blender process is active")
+    pc.add_argument("--dry-run", action="store_true", help="Print planned command and env without running")
+    pc.add_argument("--json", action="store_true", help="Emit JSON summary to stdout (progress goes to stderr)")
+    pc.set_defaults(func=cmd_contact_sheet)
+
+    # daemon (help stub; actual dispatch intercepts raw argv for transparent passthrough)
+    sub.add_parser(
+        "daemon",
+        help="Passthrough to persistent render daemon (auto-supplies patched Blender + --preset on start)",
+        add_help=False,
+    )
+
+    # compare
+    px = sub.add_parser("compare", help="One-command stock vs custom A/B benchmark + PSNR match")
+    px.add_argument("scene", help="Path to input .blend file (opened read-only)")
+    px.add_argument("-o", "--output", required=True, help="Output directory for A/B renders and compare_report.json")
+    px.add_argument("--mode", choices=("still", "anim"), default="still", help="Comparison mode (default: still)")
+    px.add_argument("--preset", choices=tuple(PRESETS.keys()), default=None, help="Custom preset (default: hero / anim-crisp)")
+    px.add_argument("--frame", type=int, default=None, help="Frame number (for --mode still)")
+    px.add_argument("--start", type=int, default=None, help="Start frame (for --mode anim)")
+    px.add_argument("--end", type=int, default=None, help="End frame (for --mode anim)")
+    px.add_argument("--step", type=int, default=1, help="Frame step (for --mode anim, default: 1)")
+    px.add_argument("--camera", default=None, help="Camera object name override")
+    px.add_argument("--res", default=None, help="Resolution WxH (e.g. 960x540)")
+    px.add_argument("--scale", type=float, default=None, help="Resolution scale override")
+    px.add_argument("--samples", type=int, default=None, help="Custom sample count override")
+    px.add_argument("--stock-samples", type=int, default=None, help="Stock sample count override (default: --samples for still, scene default for anim)")
+    px.add_argument("--device", choices=VALID_DEVICES, default="METAL", help="Cycles device (default: METAL)")
+    px.add_argument("--denoiser", choices=VALID_DENOISERS, default=None, help="Custom denoiser override (for --mode anim)")
+    px.add_argument("--no-comp", action="store_true", help="Disable scene compositor")
+    px.add_argument("--fps", type=float, default=24.0, help="Split MP4 frame rate (default: 24)")
+    px.add_argument("--split-png", action="store_true", help="Write labeled side-by-side comparison PNG")
+    px.add_argument("--split-mp4", action="store_true", help="Write labeled side-by-side comparison MP4 (--mode anim)")
+    px.add_argument("--strict-stock-rr", action="store_true", help="Disable CYCLES_VOL_SHADOW_RR on custom run")
+    px.add_argument("--progress-interval", type=float, default=2.0, help="Progress flush interval in seconds (default: 2.0)")
+    px.add_argument("--allow-busy", action="store_true", help="Run even if another Blender process is active")
+    px.add_argument("--dry-run", action="store_true", help="Print planned A/B steps without running")
+    px.add_argument("--json", action="store_true", help="Emit JSON report to stdout (progress goes to stderr)")
+    px.set_defaults(func=cmd_compare)
+
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] == "daemon":
+        return cmd_daemon(raw[1:])
+
+    parser = build_parser()
+    if not raw:
+        parser.print_help()
+        return EXIT_OK
+
+    args = parser.parse_args(raw)
+    as_json = bool(getattr(args, "json", False))
+    try:
+        return int(args.func(args))
+    except SystemExit:
+        raise
+    except ValueError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())
